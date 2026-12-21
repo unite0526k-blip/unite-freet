@@ -4,6 +4,10 @@ import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import type { Session } from "@supabase/supabase-js";
 import { supabase as maybeSupabase } from "../../lib/supabase";
+import {
+  CONTRACT_TABLE, dueDate, evaluateCondition, statusClass, validDate, yen,
+  todayJst, useContractData, type ContractCondition,
+} from "../../lib/driver-contracts";
 
 const supabase = maybeSupabase!;
 
@@ -170,6 +174,156 @@ export default function DriversPage() {
     key: SortKey;
     direction: SortDirection;
   } | null>(null);
+
+  const contractData = useContractData();
+  const [contractOpen, setContractOpen] = useState(false);
+  const [contractDriverId, setContractDriverId] = useState("");
+  const [contractEditingId, setContractEditingId] = useState<string | null>(null);
+  const [contractTitle, setContractTitle] = useState("継続稼働祝い金");
+  const [contractMonths, setContractMonths] = useState("");
+  const [contractAmount, setContractAmount] = useState("");
+  const [contractPayDate, setContractPayDate] = useState(todayJst);
+  const [contractBusy, setContractBusy] = useState(false);
+  const [contractMessage, setContractMessage] = useState("");
+
+  const contractDriver = contractData.drivers.find((driver) => String(driver.id) === contractDriverId);
+  const selectedContracts = contractData.conditions
+    .filter((condition) => condition.driver_id === contractDriverId)
+    .sort((a, b) => a.months - b.months || a.created_at.localeCompare(b.created_at));
+  const contractPreview = dueDate(contractDriver?.startDate, Number(contractMonths));
+
+  const resetContractForm = () => {
+    setContractEditingId(null);
+    setContractTitle("継続稼働祝い金");
+    setContractMonths("");
+    setContractAmount("");
+    setContractMessage("");
+  };
+
+  const selectContractDriver = (id: string) => {
+    setContractDriverId(id);
+    resetContractForm();
+    setContractPayDate(todayJst());
+  };
+
+  const openContractDriver = (id: string) => {
+    selectContractDriver(id);
+    setContractOpen(true);
+    window.setTimeout(() => document.getElementById("driver-contracts")?.scrollIntoView({ behavior: "smooth", block: "start" }), 100);
+  };
+
+  useEffect(() => {
+    const id = new URLSearchParams(window.location.search).get("contractDriver");
+    if (id) openContractDriver(id);
+  }, []);
+
+  const saveContractCondition = async () => {
+    if (contractData.access !== "ready" || contractBusy) return;
+    if (!contractDriver || !validDate(contractDriver.startDate)) {
+      return setContractMessage("先に勤務開始日を登録・クラウド保存してください");
+    }
+    if (contractDriver.status === "退職" && !contractEditingId) {
+      return setContractMessage("退職済みドライバーに新しい契約条件は追加できません");
+    }
+    const title = contractTitle.trim();
+    const months = Number(contractMonths);
+    const amount = Number(contractAmount);
+    if (!title || title.length > 100 || !contractPreview ||
+        !Number.isSafeInteger(amount) || amount <= 0 || amount > 2147483647) {
+      return setContractMessage("条件名・継続期間（1〜1200ヶ月）・正の整数の金額を確認してください");
+    }
+    const existing = selectedContracts.find((row) => row.id === contractEditingId);
+    if (contractEditingId && (!existing || existing.paid_on)) {
+      return setContractMessage("支払済み、または条件が変更されています。再読込してください");
+    }
+    if (selectedContracts.some((row) => row.id !== contractEditingId &&
+        row.months === months && row.title === title && row.amount === amount)) {
+      if (!confirm("同じ期間・条件名・金額の条件が既にあります。追加・更新しますか？")) return;
+    }
+    setContractBusy(true);
+    setContractMessage("");
+    try {
+      const payload = { driver_id: contractDriverId, driver_name: contractDriver.name, title, months, amount };
+      const query = contractEditingId
+        ? supabase.from(CONTRACT_TABLE).update(payload).eq("id", contractEditingId).is("paid_on", null)
+        : supabase.from(CONTRACT_TABLE).insert(payload);
+      const { data, error } = await query.select("id").maybeSingle();
+      if (error || !data) throw error ?? new Error("保存できませんでした");
+      resetContractForm();
+      await contractData.refresh();
+      setContractMessage("契約条件をクラウドに保存しました");
+    } catch (error) {
+      setContractMessage("保存に失敗しました：" + ((error as { message?: string })?.message ?? ""));
+    } finally {
+      setContractBusy(false);
+    }
+  };
+
+  const editContractCondition = (condition: ContractCondition) => {
+    setContractEditingId(condition.id);
+    setContractTitle(condition.title);
+    setContractMonths(String(condition.months));
+    setContractAmount(String(condition.amount));
+    setContractMessage("");
+  };
+
+  const deleteContractCondition = async (condition: ContractCondition) => {
+    if (contractBusy || contractData.access !== "ready" || condition.paid_on) return;
+    if (!confirm(`「${condition.title}（${condition.months}ヶ月・${yen(condition.amount)}）」を削除しますか？`)) return;
+    setContractBusy(true);
+    try {
+      const { data, error } = await supabase.from(CONTRACT_TABLE)
+        .delete().eq("id", condition.id).is("paid_on", null).select("id").maybeSingle();
+      if (error || !data) throw error ?? new Error("削除できませんでした");
+      if (contractEditingId === condition.id) resetContractForm();
+      await contractData.refresh();
+      setContractMessage("契約条件を削除しました");
+    } catch (error) {
+      setContractMessage("削除に失敗しました：" + ((error as { message?: string })?.message ?? ""));
+    } finally {
+      setContractBusy(false);
+    }
+  };
+
+  const markContractPaid = async (condition: ContractCondition) => {
+    if (contractBusy || contractData.access !== "ready") return;
+    // 支払直前に正本を再確認し、古い画面による退職判定・二重登録を避ける。
+    setContractBusy(true);
+    setContractMessage("");
+    try {
+      const { data: master, error: masterError } = await supabase.from("fleet_master")
+        .select("drivers").eq("id", "default").maybeSingle();
+      if (masterError || !Array.isArray(master?.drivers)) throw masterError ?? new Error("名簿を確認できません");
+      const { data: latest, error: latestError } = await supabase.from(CONTRACT_TABLE)
+        .select("*").eq("id", condition.id).maybeSingle();
+      if (latestError || !latest) throw latestError ?? new Error("条件を確認できません");
+      const current = latest as ContractCondition;
+      const driver = master.drivers.find((item: { id: string | number }) => String(item.id) === current.driver_id);
+      const evaluation = evaluateCondition(current, driver);
+      if (current.months !== condition.months || current.amount !== condition.amount ||
+          current.title !== condition.title || evaluation.status !== "達成・未払い" || !evaluation.due) {
+        throw new Error("条件の状態が変わりました。再読込してください");
+      }
+      if (!validDate(contractPayDate) || contractPayDate < evaluation.due || contractPayDate > todayJst()) {
+        throw new Error("支払日は達成日から今日までの日付を指定してください");
+      }
+      if (!confirm(`${current.driver_name}：${yen(current.amount)}を支払済みとして記録しますか？\n支払日：${contractPayDate}\n実際の振込処理は行われません。`)) return;
+      const { data, error } = await supabase.from(CONTRACT_TABLE)
+        .update({ paid_on: contractPayDate, paid_due_on: evaluation.due })
+        .eq("id", current.id).is("paid_on", null)
+        .eq("months", current.months).eq("amount", current.amount).eq("title", current.title)
+        .select("id").maybeSingle();
+      if (error || !data) throw error ?? new Error("支払済み登録できませんでした");
+      if (contractEditingId === current.id) resetContractForm();
+      await contractData.refresh();
+      setContractMessage("支払済みとして記録しました");
+    } catch (error) {
+      setContractMessage("支払登録に失敗しました：" + ((error as { message?: string })?.message ?? ""));
+      await contractData.refresh();
+    } finally {
+      setContractBusy(false);
+    }
+  };
 
   useEffect(() => {
     supabase.auth.getSession().then(({ data }) => setSession(data.session));
@@ -508,6 +662,7 @@ useEffect(() => {
     }
 
     setCloudMessage("ドライバー名簿をクラウドへ自動保存しました");
+    void contractData.refresh();
     return true;
   };
 
@@ -527,6 +682,7 @@ useEffect(() => {
       error ? `保存エラー：${error.message}` : "設定をクラウド保存しました",
     );
     setCloudBusy(false);
+    if (!error) void contractData.refresh();
   };
 
   const saveOffice = () => {
@@ -803,12 +959,17 @@ useEffect(() => {
       fixedCourse: driver.fixedCourse ?? "",
       assignmentMode: driver.assignmentMode ?? "通常",
     });
+    selectContractDriver(String(driver.id));
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
   const deleteDriver = async (id: number) => {
     const deletingDriver = drivers.find((driver) => driver.id === id);
     if (!deletingDriver) return;
+    if (contractData.access === "ready" && contractData.conditions.some((condition) => condition.driver_id === String(id))) {
+      alert("個別契約条件・支払履歴が登録されています。名簿から削除せず、退職日を登録してください。");
+      return;
+    }
     if (!confirm(`${deletingDriver.name}を削除しますか？`)) return;
 
     const nextDrivers = drivers.filter((driver) => driver.id !== id);
@@ -939,6 +1100,128 @@ useEffect(() => {
           {cloudMessage}
         </span>
       </div>
+
+      <details id="driver-contracts" open={contractOpen}
+        onToggle={(event) => setContractOpen(event.currentTarget.open)}
+        className="mb-5 rounded-xl border border-blue-200 bg-white p-4">
+        <summary className="cursor-pointer font-bold text-blue-800">
+          🎁 個別契約条件・支払履歴
+          {contractData.access === "ready" && (
+            <span className="ml-3 text-sm font-normal text-gray-500">
+              {contractData.conditions.filter((row) => evaluateCondition(row, contractData.drivers.find((d) => String(d.id) === row.driver_id), contractData.today).status === "達成・未払い").length}件 支払待ち
+            </span>
+          )}
+        </summary>
+        <div className="mt-4">
+          {contractData.access !== "ready" ? (
+            <div className="rounded-lg bg-gray-50 p-4 text-sm text-gray-600">
+              {contractData.access === "loading" ? "契約条件を読み込み中…" :
+                contractData.access === "signedOut" ? "管理者ログインが必要です。" :
+                contractData.access === "denied" ? "個別契約条件を閲覧する権限がありません。" :
+                `契約条件を取得できません。Supabaseの初期設定を確認してください。${contractData.error}`}
+              <button type="button" onClick={() => void contractData.refresh()} className="ml-2 rounded border bg-white px-3 py-1">再読込</button>
+            </div>
+          ) : (
+            <>
+              <div className="flex flex-wrap items-end gap-3">
+                <label className="min-w-60 flex-1 text-sm font-semibold">
+                  ドライバー
+                  <select className="mt-1 w-full rounded border p-2 font-normal" value={contractDriverId}
+                    disabled={contractBusy} onChange={(event) => selectContractDriver(event.target.value)}>
+                    <option value="">ドライバーを選択</option>
+                    {[...contractData.drivers].sort((a, b) => (a.office ?? "").localeCompare(b.office ?? "", "ja") || a.name.localeCompare(b.name, "ja")).map((driver) => (
+                      <option key={driver.id} value={String(driver.id)}>{driver.office}・{driver.name}{driver.status === "退職" ? "（退職）" : ""}</option>
+                    ))}
+                    {Array.from(new Set(contractData.conditions.map((row) => row.driver_id)))
+                      .filter((id) => !contractData.drivers.some((driver) => String(driver.id) === id))
+                      .map((id) => <option key={id} value={id}>{contractData.conditions.find((row) => row.driver_id === id)?.driver_name}（名簿未確認）</option>)}
+                  </select>
+                </label>
+                <button type="button" disabled={contractBusy} onClick={() => void contractData.refresh()} className="rounded border px-4 py-2">再読込</button>
+              </div>
+              {contractDriverId && (
+                <div className="mt-4 space-y-4">
+                  <div className="rounded-lg bg-gray-50 p-3 text-sm">
+                    <span className="font-semibold">{contractDriver?.name ?? selectedContracts[0]?.driver_name ?? "名簿未確認"}</span>
+                    <span className="ml-3">勤務開始日：{contractDriver?.startDate || "未登録"}</span>
+                    {contractDriver?.status === "退職" && <span className="ml-3 text-gray-600">退職日：{contractDriver.retirementDate || "未登録"}</span>}
+                    {!contractDriver && <p className="mt-1 text-amber-800">名簿に該当者がいません。履歴は保持されています。</p>}
+                  </div>
+                  {contractDriver && (contractDriver.status !== "退職" || contractEditingId) && (
+                    <div className="rounded-lg border p-3">
+                      <p className="mb-3 font-semibold">{contractEditingId ? "契約条件を編集" : "契約条件を追加"}</p>
+                      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                        <label className="text-sm font-semibold">条件名
+                          <input className="mt-1 w-full rounded border p-2 font-normal" maxLength={100} value={contractTitle} onChange={(e) => setContractTitle(e.target.value)} disabled={contractBusy}/>
+                        </label>
+                        <label className="text-sm font-semibold">継続期間（ヶ月）
+                          <input className="mt-1 w-full rounded border p-2 font-normal" type="number" min={1} max={1200} step={1} placeholder="例：6" value={contractMonths} onChange={(e) => setContractMonths(e.target.value)} disabled={contractBusy}/>
+                        </label>
+                        <label className="text-sm font-semibold">支払金額（円）
+                          <input className="mt-1 w-full rounded border p-2 font-normal" type="number" min={1} max={2147483647} step={1} placeholder="例：50000" value={contractAmount} onChange={(e) => setContractAmount(e.target.value)} disabled={contractBusy}/>
+                        </label>
+                        <div className="rounded bg-blue-50 p-2 text-sm">
+                          <p className="font-semibold">達成予定日</p>
+                          <p className="mt-1 text-blue-800">{contractPreview ?? "―"}</p>
+                        </div>
+                      </div>
+                      <div className="mt-3 flex flex-wrap gap-2">
+                        <button type="button" onClick={() => void saveContractCondition()} disabled={contractBusy || !contractPreview} className="rounded bg-blue-600 px-4 py-2 font-semibold text-white disabled:opacity-50">{contractEditingId ? "条件を更新" : "＋ 条件を保存"}</button>
+                        {contractEditingId && <button type="button" disabled={contractBusy} onClick={resetContractForm} className="rounded border px-4 py-2">キャンセル</button>}
+                      </div>
+                      <p className="mt-2 text-xs text-gray-500">半年・1年など複数回に分ける場合は、開始日からの期間と金額を1件ずつ登録します。開始日を変更した場合は先に名簿をクラウド保存してください。</p>
+                    </div>
+                  )}
+                  <div className="grid gap-2 sm:grid-cols-3">
+                    <div className="rounded bg-gray-100 p-3"><p className="text-sm text-gray-600">登録金額合計（対象外含む）</p><p className="text-lg font-bold">{yen(selectedContracts.reduce((sum, row) => sum + row.amount, 0))}</p></div>
+                    <div className="rounded bg-green-50 p-3"><p className="text-sm text-gray-600">支払済み</p><p className="text-lg font-bold text-green-700">{yen(selectedContracts.filter((row) => row.paid_on).reduce((sum, row) => sum + row.amount, 0))}</p></div>
+                    <div className="rounded bg-red-50 p-3"><p className="text-sm text-gray-600">達成済み・未払い</p><p className="text-lg font-bold text-red-700">{yen(selectedContracts.filter((row) => evaluateCondition(row, contractDriver, contractData.today).status === "達成・未払い").reduce((sum, row) => sum + row.amount, 0))}</p></div>
+                  </div>
+                  {selectedContracts.length > 0 ? (
+                    <>
+                    <label className="flex flex-wrap items-center gap-2 text-sm">実際の支払日（支払済み登録時）
+                      <input type="date" className="rounded border p-2" value={contractPayDate} max={contractData.today} disabled={contractBusy} onChange={(e) => setContractPayDate(e.target.value)}/>
+                    </label>
+                    <div className="overflow-x-auto">
+                      <table className="w-full min-w-[760px] border-collapse text-sm">
+                        <thead className="bg-gray-100">
+                          <tr>{["条件名", "継続期間", "金額", "達成日", "状況", "支払日", "操作"].map((label) => <th key={label} className="border p-2 text-left">{label}</th>)}</tr>
+                        </thead>
+                        <tbody>
+                          {selectedContracts.map((condition) => {
+                            const evaluation = evaluateCondition(condition, contractDriver, contractData.today);
+                            return (
+                              <tr key={condition.id}>
+                                <td className="border p-2">{condition.title}</td>
+                                <td className="border p-2">{condition.months}ヶ月</td>
+                                <td className="border p-2 font-semibold">{yen(condition.amount)}</td>
+                                <td className="border p-2">{evaluation.due ?? "要確認"}</td>
+                                <td className="border p-2"><span className={`inline-block rounded px-2 py-1 font-semibold ${statusClass[evaluation.status]}`}>{evaluation.status}</span>{evaluation.status === "達成間近" && <div className="mt-1 text-xs">あと{evaluation.remaining}日</div>}</td>
+                                <td className="border p-2">{condition.paid_on ?? "―"}</td>
+                                <td className="border p-2">
+                                  {condition.paid_on ? "履歴保存済み" : (
+                                    <div className="flex flex-wrap gap-2">
+                                      {evaluation.status === "達成・未払い" && <button type="button" disabled={contractBusy} onClick={() => void markContractPaid(condition)} className="rounded bg-green-600 px-2 py-1 text-white disabled:opacity-50">支払済みにする</button>}
+                                      {contractDriver && <button type="button" disabled={contractBusy} onClick={() => editContractCondition(condition)} className="rounded border px-2 py-1">編集</button>}
+                                      <button type="button" disabled={contractBusy} onClick={() => void deleteContractCondition(condition)} className="rounded border border-red-200 px-2 py-1 text-red-700">削除</button>
+                                    </div>
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                    </>
+                  ) : <p className="text-sm text-gray-500">まだ個別契約条件は登録されていません。</p>}
+                  {contractMessage && <p role="status" className="rounded bg-blue-50 p-2 text-sm">{contractMessage}</p>}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </details>
 
       <details className="mb-5 rounded-xl border bg-white p-4">
         <summary className="cursor-pointer font-bold">
@@ -1362,7 +1645,12 @@ useEffect(() => {
                         </details>
                       )}
                     </td>
-                    <td className="border p-2">{driver.name}</td>
+                    <td className="border p-2">
+                      {driver.name}
+                      <button type="button" onClick={() => openContractDriver(String(driver.id))} className="mt-1 block rounded border border-blue-200 px-2 py-0.5 text-xs font-semibold text-blue-700">
+                        契約条件{contractData.access === "ready" ? `（${contractData.conditions.filter((row) => row.driver_id === String(driver.id)).length}）` : ""}
+                      </button>
+                    </td>
                     <td className="border p-2">{driver.phone}</td>
                     <td className="border p-2 text-center">
                       {driver.startDate ? (
