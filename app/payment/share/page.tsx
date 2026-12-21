@@ -152,6 +152,100 @@ export default function PaymentSharePage() {
     }
   }
 
+  const [openingPdfId, setOpeningPdfId] = useState<string | null>(null);
+
+  async function handleOpenPdf(
+    id: string,
+    targetMonth: string,
+    type: "driver" | "company",
+    download = false,
+  ) {
+    setOpeningPdfId(id);
+    setError("");
+
+    try {
+      const url =
+        type === "driver"
+          ? `/api/payment/driver-pdf/${encodeURIComponent(id)}`
+          : `/api/payment/company-pdf/${encodeURIComponent(id)}`;
+
+      const response = await fetch(url, {
+        method: "GET",
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+
+      if (!response.ok) {
+        let message = `PDFの取得に失敗しました（${response.status}）`;
+
+        try {
+          const data = await response.json();
+          if (data.error) message = data.error;
+        } catch {
+          // JSON以外のエラーにも対応
+        }
+
+        throw new Error(message);
+      }
+
+      const blob = await response.blob();
+
+      if (
+        !blob.size ||
+        !(
+          blob.type.includes("pdf") ||
+          response.headers
+            .get("content-type")
+            ?.includes("application/pdf")
+        )
+      ) {
+        throw new Error("取得したファイルがPDFではありません。");
+      }
+
+      const pdfBlob = new Blob([blob], {
+        type: "application/pdf",
+      });
+
+      const blobUrl = URL.createObjectURL(pdfBlob);
+
+      if (download) {
+        const link = document.createElement("a");
+        link.href = blobUrl;
+        link.download = `UNITE_支払明細_${targetMonth}.pdf`;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+
+        setTimeout(() => {
+          URL.revokeObjectURL(blobUrl);
+        }, 60000);
+      } else {
+        const newWindow = window.open(blobUrl, "_blank");
+
+        if (!newWindow) {
+          URL.revokeObjectURL(blobUrl);
+          throw new Error(
+            "PDFを開けませんでした。保存ボタンをお試しください。",
+          );
+        }
+
+        setTimeout(() => {
+          URL.revokeObjectURL(blobUrl);
+        }, 60000);
+      }
+    } catch (err) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : "PDFを取得できませんでした。";
+
+      setError(message);
+      alert(message);
+    } finally {
+      setOpeningPdfId(null);
+    }
+  }
+
   function handleLogout() {
     setLoggedIn(false);
     setStatements([]);
@@ -359,22 +453,52 @@ export default function PaymentSharePage() {
                 </p>
               ) : (
                 <div className="mt-4 space-y-3">
-                  {statements.map((statement) => (
-                    <a
-                      key={statement.id}
-                      href={`/api/payment/driver-pdf/${encodeURIComponent(statement.id)}`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="flex items-center justify-between gap-3 rounded-xl border border-blue-200 bg-blue-50 px-4 py-5 font-bold text-blue-950"
-                    >
-                      <span>
-                        {formatMonth(statement.target_month)}分
-                      </span>
-                      <span className="shrink-0 text-sm">
-                        PDFを見る ›
-                      </span>
-                    </a>
-                  ))}
+
+{statements.map((statement) => (
+  <div
+    key={statement.id}
+    className="rounded-xl border border-blue-200 bg-blue-50 p-4"
+  >
+    <p className="mb-3 text-lg font-bold text-blue-950">
+      {formatMonth(statement.target_month)}分
+    </p>
+
+    <div className="grid grid-cols-2 gap-3">
+      <button
+        type="button"
+        disabled={openingPdfId !== null}
+        onClick={() =>
+          handleOpenPdf(
+            statement.id,
+            statement.target_month,
+            "driver",
+          )
+        }
+        className="rounded-xl bg-blue-900 px-3 py-3 font-bold text-white disabled:opacity-50"
+      >
+        {openingPdfId === statement.id
+          ? "読み込み中..."
+          : "PDFを見る"}
+      </button>
+
+      <button
+        type="button"
+        disabled={openingPdfId !== null}
+        onClick={() =>
+          handleOpenPdf(
+            statement.id,
+            statement.target_month,
+            "driver",
+            true,
+          )
+        }
+        className="rounded-xl border border-blue-900 bg-white px-3 py-3 font-bold text-blue-950 disabled:opacity-50"
+      >
+        PDFを保存
+      </button>
+    </div>
+  </div>
+))}
                 </div>
               )}
             </section>
