@@ -47,6 +47,22 @@ type Driver = {
 
 type DriverForm = Omit<Driver, "id" | "subOffice">;
 
+// 退職日は最終在籍日。日本時間で翌日から退職扱いにする。
+const validRetirementDate = (driver: Pick<Driver, "retirementDate" | "startDate">) => {
+  const end = driver.retirementDate;
+  return validDate(end) && (!validDate(driver.startDate) || end >= driver.startDate) ? end : "";
+};
+const normalizeRetirementStatus = (driver: Driver, today: string): Driver => {
+  const end = validRetirementDate(driver);
+  if (!end) return driver;
+  const status: DriverStatus = end < today ? "退職" : driver.status === "退職" ? "稼働" : driver.status;
+  return status === driver.status ? driver : { ...driver, status };
+};
+const isRetirementPlanned = (driver: Driver, today: string) => {
+  const end = validRetirementDate(driver);
+  return Boolean(end && end >= today);
+};
+
 const STORAGE_KEY = "unite-fleet-drivers";
 const OFFICES_STORAGE_KEY = "unite-fleet-offices";
 const COURSE_SETTINGS_KEY = "unite-fleet-course-settings";
@@ -145,6 +161,18 @@ const emptyForm = (): DriverForm => ({
 
 export default function DriversPage() {
   const [drivers, setDrivers] = useState<Driver[]>([]);
+  const [retirementToday, setRetirementToday] = useState(todayJst);
+  useEffect(() => {
+    const refreshDay = () => setRetirementToday(todayJst());
+    const timer = window.setInterval(refreshDay, 30000);
+    window.addEventListener("focus", refreshDay);
+    document.addEventListener("visibilitychange", refreshDay);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refreshDay);
+      document.removeEventListener("visibilitychange", refreshDay);
+    };
+  }, []);
   const [search, setSearch] = useState("");
   const [editingId, setEditingId] = useState<number | null>(null);
   const [form, setForm] = useState<DriverForm>(emptyForm);
@@ -378,7 +406,7 @@ export default function DriversPage() {
           : [];
 
         // 保存済みが [] でも、その状態を正として復活させない。
-        setDrivers(normalized);
+        setDrivers(normalized.map((driver) => normalizeRetirementStatus(driver, todayJst())));
         localStorage.setItem(DRIVERS_INITIALIZED_KEY, "true");
       } catch {
         // 壊れた保存データを初期名簿で上書きしない。
@@ -463,6 +491,46 @@ useEffect(() => {
     window.removeEventListener("storage", handleStorage);
   };
 }, [session]);
+
+  useEffect(() => {
+    if (!loaded) return;
+    setDrivers((previous) => {
+      const next = previous.map((driver) => normalizeRetirementStatus(driver, retirementToday));
+      return next.some((driver, index) => driver !== previous[index]) ? next : previous;
+    });
+  }, [loaded, retirementToday]);
+
+  // 別端末で登録した退職予定も反映する。名簿のその他の編集内容は置換しない。
+  useEffect(() => {
+    if (!loaded || !session || cloudBusy) return;
+    let cancelled = false;
+    let running = false;
+    const syncRetirementDates = async () => {
+      if (running || cancelled) return;
+      running = true;
+      try {
+        const { data, error } = await supabase.from("fleet_master").select("drivers").eq("id", "default").maybeSingle();
+        if (cancelled || error || !Array.isArray(data?.drivers)) return;
+        const cloud = new Map<string, Driver>((data.drivers as Driver[]).map((driver) => [String(driver.id), driver]));
+        setDrivers((previous) => {
+          const next = previous.map((driver) => {
+            const remote = cloud.get(String(driver.id));
+            if (!remote) return normalizeRetirementStatus(driver, todayJst());
+            // 退職日が関係するレコードだけ同期し、通常の稼働状態などには触れない。
+            if (!remote.retirementDate && !driver.retirementDate && remote.status !== "退職" && driver.status !== "退職") return driver;
+            const updated = normalizeRetirementStatus({ ...driver, retirementDate: remote.retirementDate ?? "", status: remote.status }, todayJst());
+            return updated.status === driver.status && (updated.retirementDate ?? "") === (driver.retirementDate ?? "") ? driver : updated;
+          });
+          return next.some((driver, index) => driver !== previous[index]) ? next : previous;
+        });
+      } finally { running = false; }
+    };
+    void syncRetirementDates().catch(() => {});
+    const refresh = () => { void syncRetirementDates().catch(() => {}); };
+    const timer = window.setInterval(refresh, 60000);
+    window.addEventListener("focus", refresh);
+    return () => { cancelled = true; window.clearInterval(timer); window.removeEventListener("focus", refresh); };
+  }, [loaded, session?.user.id, cloudBusy]);
 
   useEffect(() => {
     if (!loaded) return;
@@ -611,13 +679,14 @@ useEffect(() => {
         : [];
 
       if (nextOffices.length) setOffices(nextOffices);
-      setDrivers(nextDrivers);
+      const datedDrivers = nextDrivers.map((driver) => normalizeRetirementStatus(driver, todayJst()));
+      setDrivers(datedDrivers);
       if (nextCourses.length) setCourseSettings(nextCourses);
 
       if (nextOffices.length) {
         localStorage.setItem(OFFICES_STORAGE_KEY, JSON.stringify(nextOffices));
       }
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(nextDrivers));
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(datedDrivers));
       localStorage.setItem(DRIVERS_INITIALIZED_KEY, "true");
       if (nextCourses.length) {
         localStorage.setItem(COURSE_SETTINGS_KEY, JSON.stringify(nextCourses));
@@ -627,13 +696,19 @@ useEffect(() => {
     setCloudBusy(false);
   };
 
-  const persistDrivers = async (nextDrivers: Driver[]) => {
-    // 画面・localStorage・fleet_master を必ず同じ名簿にする。
-    // 削除済みドライバーを DEFAULT_DRIVERS や古いクラウド名簿から復活させない。
-    setDrivers(nextDrivers);
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(nextDrivers));
-    localStorage.setItem(DRIVERS_INITIALIZED_KEY, "true");
-
+  const persistDrivers = async (nextDrivers: Driver[], requireCloud = false) => {
+    const normalizedDrivers = nextDrivers.map((driver) => normalizeRetirementStatus(driver, todayJst()));
+    const saveLocal = () => {
+      setDrivers(normalizedDrivers);
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(normalizedDrivers));
+      localStorage.setItem(DRIVERS_INITIALIZED_KEY, "true");
+    };
+    // 退職日変更はクラウド保存後に画面へ反映する。保存に失敗しても元の名簿を維持。
+    if (requireCloud && !session) {
+      setCloudMessage("退職日の登録・変更には管理者ログインが必要です");
+      return false;
+    }
+    if (!requireCloud) saveLocal();
     if (!session) {
       setCloudMessage(
         "ローカル保存しました。クラウド反映には管理者ログインが必要です",
@@ -645,7 +720,7 @@ useEffect(() => {
     const { error } = await supabase.from("fleet_master").upsert({
       id: "default",
       offices,
-      drivers: nextDrivers,
+      drivers: normalizedDrivers,
       course_settings: courseSettings,
       updated_by: session.user.id,
       updated_at: new Date().toISOString(),
@@ -656,11 +731,12 @@ useEffect(() => {
     if (error) {
       setCloudMessage(`クラウド保存エラー：${error.message}`);
       alert(
-        `ローカルには保存しましたが、クラウド保存に失敗しました。\n${error.message}`,
+        requireCloud ? `退職日のクラウド保存に失敗しました。変更は反映していません。\n${error.message}` : `ローカルには保存しましたが、クラウド保存に失敗しました。\n${error.message}`,
       );
       return false;
     }
 
+    if (requireCloud) saveLocal();
     setCloudMessage("ドライバー名簿をクラウドへ自動保存しました");
     void contractData.refresh();
     return true;
@@ -821,6 +897,7 @@ useEffect(() => {
           driver.phone,
           driver.startDate ?? "",
           driver.retirementDate ?? "",
+          isRetirementPlanned(driver, retirementToday) ? "退職予定" : "",
           getDailyStatus(driver),
           ...(driver.supportedCourses ?? []),
           driver.fixedCourse ?? "",
@@ -846,7 +923,7 @@ useEffect(() => {
         }
         return sortDirection === "asc" ? result : -result;
       });
-  }, [drivers, search, sortKey, sortDirection, pinnedSort, offices]);
+  }, [drivers, search, sortKey, sortDirection, pinnedSort, offices, retirementToday, dayAssignments]);
 
   const changeSort = (key: SortKey) => {
     if (sortKey === key) {
@@ -903,13 +980,17 @@ useEffect(() => {
       return;
     }
 
+    if (cloudBusy) return;
+    if (form.retirementDate && !validDate(form.retirementDate)) {
+      alert("正しい退職日を入力してください");
+      return;
+    }
     if (form.status === "退職" && !form.retirementDate) {
       alert("退職の場合は退職日を入力してください");
       return;
     }
 
     if (
-      form.status === "退職" &&
       form.startDate &&
       form.retirementDate &&
       form.retirementDate < form.startDate
@@ -927,8 +1008,10 @@ useEffect(() => {
       supportedCourses: form.supportedCourses ?? [],
       fixedCourse: form.fixedCourse ?? "",
       assignmentMode: form.assignmentMode ?? "通常",
-      retirementDate:
-        form.status === "退職" ? (form.retirementDate ?? "") : "",
+      retirementDate: form.retirementDate ?? "",
+      status: (form.retirementDate && form.retirementDate < todayJst()
+        ? "退職"
+        : form.status === "退職" ? "稼働" : form.status) as DriverStatus,
     };
 
     const nextDrivers: Driver[] =
@@ -940,8 +1023,15 @@ useEffect(() => {
           )
         : [...drivers, { id: Date.now(), ...normalized }];
 
-    await persistDrivers(nextDrivers);
-    resetForm();
+    const before = drivers.find((driver) => driver.id === editingId);
+    const retirementChanged = Boolean(normalized.retirementDate || before?.retirementDate) &&
+      (normalized.retirementDate !== (before?.retirementDate ?? "") || normalized.status !== before?.status);
+    if (retirementChanged && !session) {
+      alert("退職日の登録・変更は管理者ログイン後に行ってください。");
+      return;
+    }
+    if (retirementChanged && normalized.status === "退職" && !confirm(`${form.name}さんは退職日を過ぎています。退職者リストへ移動しますか？`)) return;
+    if (await persistDrivers(nextDrivers, retirementChanged)) resetForm();
   };
 
   const editDriver = (driver: Driver) => {
@@ -1144,7 +1234,7 @@ useEffect(() => {
                   <div className="rounded-lg bg-gray-50 p-3 text-sm">
                     <span className="font-semibold">{contractDriver?.name ?? selectedContracts[0]?.driver_name ?? "名簿未確認"}</span>
                     <span className="ml-3">勤務開始日：{contractDriver?.startDate || "未登録"}</span>
-                    {contractDriver?.status === "退職" && <span className="ml-3 text-gray-600">退職日：{contractDriver.retirementDate || "未登録"}</span>}
+                    {contractDriver?.retirementDate && <span className="ml-3 text-gray-600">{contractDriver.status === "退職" ? "退職日" : "退職予定日"}：{contractDriver.retirementDate}</span>}
                     {!contractDriver && <p className="mt-1 text-amber-800">名簿に該当者がいません。履歴は保持されています。</p>}
                   </div>
                   {contractDriver && (contractDriver.status !== "退職" || contractEditingId) && (
@@ -1372,22 +1462,17 @@ useEffect(() => {
               title="勤務開始日"
             />
 
-            {form.status === "退職" ? (
+            <label className="min-w-0 text-xs font-semibold text-gray-600">
+              退職日（任意）
               <input
                 type="date"
-                className="min-w-0 rounded border border-red-300 bg-red-50 p-2"
+                className={`block w-full min-w-0 rounded border p-2 ${form.retirementDate ? "border-amber-400 bg-amber-50" : "bg-white"}`}
                 value={form.retirementDate ?? ""}
                 min={form.startDate || undefined}
-                onChange={(event) =>
-                  setForm({ ...form, retirementDate: event.target.value })
-                }
-                title="退職日"
+                onChange={(event) => setForm((previous) => ({ ...previous, retirementDate: event.target.value, status: previous.status === "退職" && (!event.target.value || event.target.value >= todayJst()) ? "稼働" : previous.status }))}
+                title="最終在籍日。退職日の翌日から退職になります"
               />
-            ) : (
-              <div className="flex min-w-0 items-center rounded border bg-gray-50 px-3 text-sm text-gray-400">
-                退職日
-              </div>
-            )}
+            </label>
             <select
               className="min-w-0 rounded border p-2"
               value={form.status}
@@ -1404,10 +1489,17 @@ useEffect(() => {
             <button
               type="button"
               onClick={saveDriver}
-              className="rounded bg-blue-600 px-3 py-2 font-semibold text-white"
+              disabled={cloudBusy}
+              className="rounded bg-blue-600 px-3 py-2 font-semibold text-white disabled:opacity-50"
             >
               {editingId !== null ? "更新" : "登録"}
             </button>
+            {form.retirementDate && (
+              <div className="col-span-8 flex flex-wrap items-center gap-3 rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-900">
+                <span>{form.retirementDate >= retirementToday ? `退職予定：${form.retirementDate.replaceAll("-", "/")} まで在籍` : "退職日を過ぎています。更新すると退職者リストへ移動します。"}</span>
+                <button type="button" disabled={cloudBusy} onClick={() => setForm((previous) => ({ ...previous, retirementDate: "", status: previous.status === "退職" ? "稼働" : previous.status }))} className="rounded border border-amber-400 bg-white px-2 py-1 font-semibold">退職予定を解除</button>
+              </div>
+            )}
             {editingId !== null && (
               <button
                 type="button"
@@ -1674,9 +1766,12 @@ useEffect(() => {
                       )}
                     </td>
                     <td className="border p-2 text-center">
-                      {driver.status === "退職" && driver.retirementDate
-                        ? driver.retirementDate.replaceAll("-", "/")
-                        : "―"}
+                      {driver.retirementDate ? (
+                        <div className="space-y-1">
+                          <div className="font-semibold">{driver.retirementDate.replaceAll("-", "/")}</div>
+                          {isRetirementPlanned(driver, retirementToday) && <span className="inline-block rounded bg-amber-100 px-2 py-1 text-xs font-bold text-amber-800">退職予定</span>}
+                        </div>
+                      ) : "―"}
                     </td>
                     <td className="border p-2 text-center">
                       {(() => {

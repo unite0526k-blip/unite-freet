@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { supabase as maybeSupabase } from "../../../lib/supabase";
+import { todayJst, validDate } from "../../../lib/driver-contracts";
 
 const supabase = maybeSupabase!;
 const STORAGE_KEY = "unite-fleet-drivers";
@@ -17,6 +18,14 @@ type Driver = {
   status: "稼働" | "休み" | "応援" | "退職";
   [key: string]: unknown;
 };
+
+// 退職日は最終在籍日。退職日の翌日から退職リストに表示する。
+function normalizeRetirement(driver: Driver, today: string): Driver {
+  const end = driver.retirementDate;
+  if (!validDate(end) || (validDate(driver.startDate) && end < driver.startDate)) return driver;
+  const status: Driver["status"] = end < today ? "退職" : driver.status === "退職" ? "稼働" : driver.status;
+  return status === driver.status ? driver : { ...driver, status };
+}
 
 function normalizeName(value: string) {
   return value.replace(/[\s　]+/g, "").trim();
@@ -43,6 +52,7 @@ function tenure(startText?: string, endText?: string) {
 
 export default function RetiredDriversPage() {
   const [drivers, setDrivers] = useState<Driver[]>([]);
+  const [retirementToday, setRetirementToday] = useState(todayJst);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
@@ -51,6 +61,18 @@ export default function RetiredDriversPage() {
   const [pinEdits, setPinEdits] = useState<Record<number, string>>({});
   const [visiblePins, setVisiblePins] = useState<Record<number, string>>({});
   const [pinLoadingId, setPinLoadingId] = useState<number | null>(null);
+
+  useEffect(() => {
+    const refreshDay = () => setRetirementToday(todayJst());
+    const timer = window.setInterval(refreshDay, 30000);
+    window.addEventListener("focus", refreshDay);
+    document.addEventListener("visibilitychange", refreshDay);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refreshDay);
+      document.removeEventListener("visibilitychange", refreshDay);
+    };
+  }, []);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -78,11 +100,12 @@ export default function RetiredDriversPage() {
     }
   }, []);
 
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => { void load(); }, [load, retirementToday]);
 
-  const retired = useMemo(() => drivers.filter((d) => d.status === "退職")
+  const retired = useMemo(() => drivers.map((driver) => normalizeRetirement(driver, retirementToday))
+    .filter((d) => d.status === "退職")
     .filter((d) => [d.name, d.office, d.phone ?? ""].join(" ").toLowerCase().includes(search.toLowerCase()))
-    .sort((a, b) => (b.retirementDate ?? "").localeCompare(a.retirementDate ?? "")), [drivers, search]);
+    .sort((a, b) => (b.retirementDate ?? "").localeCompare(a.retirementDate ?? "")), [drivers, search, retirementToday]);
 
   const showPin = async (driver: Driver) => {
     if (visiblePins[driver.id]) {
@@ -128,9 +151,16 @@ export default function RetiredDriversPage() {
         .select("offices,drivers,course_settings").eq("id", "default").single();
       if (readError) throw readError;
       const current = Array.isArray(master?.drivers) ? master.drivers as Driver[] : [];
+      const today = todayJst();
       const target = current.find((d) => d.id === driver.id);
-      if (!target || target.status !== "退職") throw new Error("退職者データが更新されています。再読込してください。");
-      const next = current.map((d) => d.id === driver.id ? { ...d, ...patch } : d);
+      if (!target || normalizeRetirement(target, today).status !== "退職") throw new Error("退職者データが更新されています。再読込してください。");
+      if (patch.retirementDate && (!validDate(patch.retirementDate) || (validDate(target.startDate) && patch.retirementDate < target.startDate))) {
+        throw new Error("退職日は勤務開始日以降の正しい日付を入力してください。");
+      }
+      const next = current.map((d) => {
+        const original = normalizeRetirement(d, today);
+        return d.id === driver.id ? normalizeRetirement({ ...original, ...patch }, today) : original;
+      });
       const { error } = await supabase.from("fleet_master").upsert({
         id: "default", offices: master.offices, drivers: next,
         course_settings: master.course_settings,
@@ -139,8 +169,12 @@ export default function RetiredDriversPage() {
       if (error) throw error;
       localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
       setDrivers(next);
+      setDateEdits((old) => { const copy = { ...old }; delete copy[driver.id]; return copy; });
       setVisiblePins({});
-      setMessage(`${driver.name}さんの情報を保存しました。`);
+      const updated = next.find((d) => d.id === driver.id);
+      setMessage(updated?.status !== "退職" && updated?.retirementDate
+        ? `${driver.name}さんを退職予定としてドライバー管理に戻しました。`
+        : `${driver.name}さんの情報を保存しました。`);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "保存に失敗しました。");
     } finally { setBusy(false); }
@@ -213,11 +247,12 @@ export default function RetiredDriversPage() {
               </div>
               <div className="flex flex-wrap items-end gap-3 border-t pt-4">
                 <label className="text-sm">退職日を変更
-                  <input type="date" className="mt-1 block rounded border p-2" value={dateEdits[driver.id] ?? driver.retirementDate ?? ""} onChange={(e) => setDateEdits((old) => ({ ...old, [driver.id]: e.target.value }))} />
+                  <input type="date" className="mt-1 block rounded border p-2" min={driver.startDate || undefined} value={dateEdits[driver.id] ?? driver.retirementDate ?? ""} onChange={(e) => setDateEdits((old) => ({ ...old, [driver.id]: e.target.value }))} />
                 </label>
                 <button disabled={busy} className="rounded bg-blue-600 px-4 py-2 text-white disabled:opacity-50" onClick={() => {
                   const date = dateEdits[driver.id] ?? driver.retirementDate ?? "";
-                  if (!date || (driver.startDate && date < driver.startDate)) return setMessage("退職日は勤務開始日以降の日付を入力してください。");
+                  if (!validDate(date) || (driver.startDate && date < driver.startDate)) return setMessage("退職日は勤務開始日以降の日付を入力してください。");
+                  if (date >= todayJst() && !confirm(`${driver.name}さんは退職予定となり、ドライバー管理へ戻ります。よろしいですか？`)) return;
                   void updateDriver(driver, { retirementDate: date });
                 }}>退職日を保存</button>
                 <button disabled={busy} className="rounded bg-green-600 px-4 py-2 text-white disabled:opacity-50" onClick={() => {
