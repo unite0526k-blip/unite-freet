@@ -143,6 +143,7 @@ function getAssignment(
   region: Region,
   shiftsByDate: ShiftsByDate,
 ) {
+  if (!Object.prototype.hasOwnProperty.call(shiftsByDate, dateKey(date))) return "未公開";
   const weekday = date.getDay();
 
   const savedCourses = shiftsByDate[dateKey(date)]?.[region] ?? [];
@@ -189,7 +190,9 @@ const [month, setMonth] = useState(() => {
   const [driverName, setDriverName] = useState("");
   const [viewMode, setViewMode] = useState<ViewMode>("personal");
   const [selectedDay, setSelectedDay] = useState(12);
-  const [shiftsByDate, setShiftsByDate] = useState<ShiftsByDate>({});
+  const [publishedSchedule, setPublishedSchedule] = useState<{ month: string; shifts: ShiftsByDate } | null>(null);
+  const shiftsByDate: ShiftsByDate = publishedSchedule && publishedSchedule.month === month ? publishedSchedule.shifts : {};
+  const isPublished = (date: Date) => Object.prototype.hasOwnProperty.call(shiftsByDate, dateKey(date));
   const [cloudRoster, setCloudRoster] = useState<CloudRosterItem[]>([]);
   const [rosterLoading, setRosterLoading] = useState(true);
   const [rosterError, setRosterError] = useState("");
@@ -243,63 +246,39 @@ const [month, setMonth] = useState(() => {
     const refresh = async () => {
       setCloudLoading(true);
       setCloudMessage("");
-      const { data: monthRow, error: monthError } = await supabase
-        .from("shift_months")
-        .select("id,published_at")
-        .eq("month_key", month)
-        .eq("status", "published")
-        .maybeSingle();
-      if (cancelled) return;
-      if (monthError || !monthRow) {
-        setShiftsByDate({});
-        setCloudLoading(false);
-        setCloudMessage(
-          monthError
-            ? "シフトを読み込めませんでした。"
-            : `${month}はまだ公開されていません。`,
-        );
-        return;
-      }
-      const { data: assignments, error } = await supabase
-        .from("shift_assignments")
-        .select("work_date,area,course,driver_name,status")
-        .eq("shift_month_id", monthRow.id)
-        .order("work_date")
-        .range(0, 4999);
-      if (cancelled) return;
-      if (error) {
-        setShiftsByDate({});
-        setCloudMessage("シフトを読み込めませんでした。");
-        setCloudLoading(false);
-        return;
-      }
-      const loaded: ShiftsByDate = {};
-      (assignments ?? []).forEach((row, index) => {
-        const workDate = String(row.work_date);
-        const region = row.area as Region;
-        if (!loaded[workDate])
-          loaded[workDate] = { 松阪: [], 伊勢: [], 伊賀: [] };
-        loaded[workDate][region].push({
-          id: index + 1,
-          course: row.course,
-          driver: row.driver_name ?? "",
-          status: row.status,
-        });
-      });
-      setShiftsByDate(loaded);
-      setCloudMessage(
-        `公開シフトを更新しました（${assignments?.length ?? 0}件・${
-          monthRow.published_at
-            ? new Date(monthRow.published_at).toLocaleString("ja-JP")
-            : "公開日時不明"
-        }公開）。`,
-      );
-      setCloudLoading(false);
+      setPublishedSchedule(null);
+      try {
+        const { data, error } = await supabase.from("shift_public_days")
+          .select("work_date,assignments,published_at").eq("month_key", month).order("work_date");
+        if (cancelled) return;
+        if (error) throw error;
+        const loaded: ShiftsByDate = {};
+        let id = 0;
+        for (const day of data ?? []) {
+          const date = String(day.work_date).slice(0, 10);
+          if (!date.startsWith(`${month}-`)) continue;
+          loaded[date] = { 松阪: [], 伊勢: [], 伊賀: [] };
+          const rows = Array.isArray(day.assignments) ? day.assignments : [];
+          for (const row of rows) {
+            const region = String(row.area ?? "").replace(/営業所$/, "") as Region;
+            if (!REGIONS.includes(region)) continue;
+            loaded[date][region].push({ id: ++id, course: String(row.course ?? ""), driver: String(row.driver_name ?? ""), status: row.status as SavedCourse["status"] });
+          }
+        }
+        setPublishedSchedule({ month, shifts: loaded });
+        const count = Object.keys(loaded).length;
+        const [year, monthNumber] = month.split("-").map(Number);
+        const total = new Date(year, monthNumber, 0).getDate();
+        setCloudMessage(count ? `${count}/${total}日公開済み。未公開の日は確定していません。` : `${month}はまだ公開されていません。`);
+      } catch {
+        if (!cancelled) {
+          setPublishedSchedule(null);
+          setCloudMessage("シフトを読み込めませんでした。再読込してください。");
+        }
+      } finally { if (!cancelled) setCloudLoading(false); }
     };
-    refresh();
-    return () => {
-      cancelled = true;
-    };
+    void refresh();
+    return () => { cancelled = true; };
   }, [month, refreshKey]);
 
   useEffect(() => {
@@ -392,8 +371,9 @@ const [month, setMonth] = useState(() => {
     return {
       ...item,
       assignments,
+      published: isPublished(item.date),
       assignment:
-        assignments.length > 0
+        !isPublished(item.date) ? "未公開" : assignments.length > 0
           ? assignments
               .map(
                 (entry) =>
@@ -409,7 +389,7 @@ const [month, setMonth] = useState(() => {
   ).length;
 
   const holidays = personalSchedule.filter(
-    (item) => item.assignments.length === 0,
+    (item) => item.published && item.assignments.length === 0,
   ).length;
 
   const workDaysByRegion = REGIONS.reduce<Record<Region, number>>(
@@ -428,7 +408,8 @@ const [month, setMonth] = useState(() => {
     .map((targetRegion) => `${targetRegion}${workDaysByRegion[targetRegion]}日`)
     .join("・");
 
-  const selectedDate = new Date(year, monthNumber - 1, selectedDay);
+  const selectedDate = new Date(year, monthNumber - 1, Math.min(selectedDay, days.length));
+  const selectedDatePublished = isPublished(selectedDate);
 
   const selectedDateCourses =
     shiftsByDate[dateKey(selectedDate)]?.[region] ?? [];
@@ -437,7 +418,7 @@ const [month, setMonth] = useState(() => {
       ? selectedDateCourses.map((course) => course.course)
       : officeData.courses;
 
-  const dailyAssignments = selectedCourseNames.map((course) => {
+  const dailyAssignments = (selectedDatePublished ? selectedCourseNames : []).map((course) => {
     const savedCourse = selectedDateCourses.find(
       (item) => item.course === course,
     );
@@ -564,7 +545,7 @@ const [month, setMonth] = useState(() => {
             <input
               type="month"
               value={month}
-              onChange={(event) => setMonth(event.target.value)}
+              onChange={(event) => { if (event.target.value) { setMonth(event.target.value); setSelectedDay(1); } }}
               className="min-h-11 rounded-xl border border-slate-300 bg-white px-4 font-medium"
             />
           </div>
@@ -607,22 +588,23 @@ const [month, setMonth] = useState(() => {
 
           <div className="mt-5 grid grid-cols-2 overflow-hidden rounded-2xl border border-blue-200 bg-white">
             <div className="p-5 text-center">
-              <p className="font-bold text-blue-600">今月の稼働</p>
+              <p className="font-bold text-blue-600">公開分の稼働</p>
               <p className="mt-1 text-4xl font-bold text-blue-950">
                 {workingDays}日
               </p>
               <p className="mt-2 text-sm font-semibold text-blue-700">
-                {workBreakdown || "今月の配置なし"}
+                {workBreakdown || "公開分の配置なし"}
               </p>
             </div>
 
             <div className="border-l border-blue-200 p-5 text-center">
-              <p className="font-bold text-purple-600">休み</p>
+              <p className="font-bold text-purple-600">公開分の休み</p>
               <p className="mt-1 text-4xl font-bold text-purple-700">
                 {holidays}日
               </p>
             </div>
           </div>
+          <p className="mt-3 text-sm font-semibold text-slate-600">未公開：{days.length - Object.keys(shiftsByDate).length}日（休みの日数には含みません）</p>
         </section>
 
         <details className="mt-5 rounded-2xl border border-blue-200 bg-blue-50 p-5">
@@ -713,6 +695,7 @@ const [month, setMonth] = useState(() => {
         {viewMode === "personal" ? (
           <section className="mt-5 space-y-3">
             {personalSchedule.map((item) => {
+              const isUnpublished = !item.published;
               const isHoliday = item.assignment === "休み";
               const isUnassigned = item.assignment === "未配置";
 
@@ -735,7 +718,7 @@ const [month, setMonth] = useState(() => {
 
                     <div
                       className={`rounded-xl p-4 text-xl font-bold ${
-                        isHoliday
+                        isUnpublished ? "bg-slate-100 text-slate-500" : isHoliday
                           ? "bg-purple-50 text-purple-700"
                           : isUnassigned
                             ? "bg-red-50 text-red-700"
@@ -747,14 +730,14 @@ const [month, setMonth] = useState(() => {
 
                     <span
                       className={`rounded-full px-3 py-2 text-sm font-bold ${
-                        isHoliday
+                        isUnpublished ? "bg-slate-100 text-slate-500" : isHoliday
                           ? "bg-purple-100 text-purple-700"
                           : isUnassigned
                             ? "bg-red-100 text-red-700"
                             : "bg-green-100 text-green-700"
                       }`}
                     >
-                      {isHoliday
+                      {isUnpublished ? "未確定" : isHoliday
                         ? "休み"
                         : item.assignment === "未配置"
                           ? "未配置"
@@ -768,7 +751,9 @@ const [month, setMonth] = useState(() => {
                     </h3>
 
                     <div className="mt-3 grid gap-2 sm:grid-cols-2">
-                      {item.assignments.length > 0 ? (
+                      {isUnpublished ? (
+                        <p className="rounded-xl bg-slate-100 px-4 py-3 font-semibold text-slate-500">シフトはまだ公開されていません。</p>
+                      ) : item.assignments.length > 0 ? (
                         item.assignments.map((entry, index) => (
                           <div
                             key={`${entry.region}-${entry.course}-${index}`}
@@ -834,6 +819,7 @@ const [month, setMonth] = useState(() => {
                           region,
                           shiftsByDate,
                         );
+                        const isUnpublished = assignment === "未公開";
                         const isHoliday = assignment === "休み";
                         const isUnassigned = assignment === "未配置";
 
@@ -842,7 +828,7 @@ const [month, setMonth] = useState(() => {
                             key={item.day}
                             onClick={() => setSelectedDay(item.day)}
                             className={`cursor-pointer border-b border-r border-slate-200 p-2 text-center font-semibold ${
-                              isHoliday
+                              isUnpublished ? "bg-slate-100 text-slate-500" : isHoliday
                                 ? "bg-purple-50 text-purple-700"
                                 : isUnassigned
                                   ? "bg-red-50 text-red-700"
@@ -867,10 +853,11 @@ const [month, setMonth] = useState(() => {
               className="mt-6 overflow-hidden rounded-2xl border border-slate-200 bg-white"
             >
               <summary className="cursor-pointer list-none p-5 text-xl font-bold text-blue-950">
-                📅 {monthNumber}月{selectedDay}日の全コース配置
+                📅 {monthNumber}月{selectedDate.getDate()}日の全コース配置
               </summary>
 
               <div className="border-t border-slate-200">
+                {!selectedDatePublished && <p className="p-5 font-semibold text-slate-500">この日のシフトは未公開です。</p>}
                 {dailyAssignments.map((item) => (
                   <div
                     key={item.course}

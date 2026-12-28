@@ -457,9 +457,13 @@ export default function ShiftPage() {
   const [authPassword, setAuthPassword] = useState("");
   const [cloudMessage, setCloudMessage] = useState("");
   const [cloudBusy, setCloudBusy] = useState(false);
-  const [monthStatus, setMonthStatus] = useState<"draft" | "published">(
-    "draft",
-  );
+  const [publication, setPublication] = useState<{
+    month: string;
+    days: Array<{ work_date: string; assignments: Array<{ driver_name?: string; status?: string }> }>;
+  } | null>(null);
+  const [publicationError, setPublicationError] = useState("");
+  const [publicationRefresh, setPublicationRefresh] = useState(0);
+  const [publicationRange, setPublicationRange] = useState({ month: "", start: "", end: "" });
   const [localDataReady, setLocalDataReady] = useState(false);
   const [activeTab, setActiveTab] = useState<Region>("松阪");
   const [registeredOffices, setRegisteredOffices] = useState<Region[]>(DEFAULT_REGIONS);
@@ -475,6 +479,45 @@ export default function ShiftPage() {
   const [autoMonth, setAutoMonth] = useState(() =>
     formatDateKey(new Date()).slice(0, 7),
   );
+  const validPublicationMonth = /^\d{4}-(0[1-9]|1[0-2])$/.test(autoMonth);
+  const [publicationYear, publicationMonthNumber] = autoMonth.split("-").map(Number);
+  const publicationMonthDays = validPublicationMonth ? new Date(publicationYear, publicationMonthNumber, 0).getDate() : 0;
+  const publicationDates = Array.from({ length: publicationMonthDays }, (_, index) =>
+    `${autoMonth}-${String(index + 1).padStart(2, "0")}`,
+  );
+  const publishStart = publicationRange.month === autoMonth ? publicationRange.start : `${autoMonth}-01`;
+  const publishEnd = publicationRange.month === autoMonth ? publicationRange.end : `${autoMonth}-07`;
+  const publicationReady = publication?.month === autoMonth && !publicationError;
+  const publicDays = publicationReady && publication ? publication.days : [];
+  const publicDateSet = new Set(publicDays.map((day) => day.work_date));
+  const validPublicationRange = publicationDates.includes(publishStart) && publicationDates.includes(publishEnd) && publishStart <= publishEnd;
+  const choosePublicationRange = (start: string, end: string) => setPublicationRange({ month: autoMonth, start, end });
+  const selectNextWeek = () => {
+    const start = publicationDates.findIndex((date) => !publicDateSet.has(date));
+    if (start < 0) return;
+    choosePublicationRange(publicationDates[start], publicationDates[Math.min(start + 6, publicationDates.length - 1)]);
+  };
+  useEffect(() => {
+    if (!session || !validPublicationMonth) { setPublication(null); return; }
+    let cancelled = false;
+    setPublication(null);
+    setPublicationError("");
+    void (async () => {
+      try {
+        const { data, error } = await supabase.from("shift_public_days")
+          .select("work_date,assignments").eq("month_key", autoMonth).order("work_date");
+        if (error) throw error;
+        if (!cancelled) setPublication({ month: autoMonth, days: (data ?? []).map((day) => ({
+          work_date: String(day.work_date).slice(0, 10),
+          assignments: Array.isArray(day.assignments) ? day.assignments : [],
+        })) });
+      } catch (error) {
+        if (!cancelled) setPublicationError(`公開状況の取得に失敗しました：${error instanceof Error ? error.message : "再読込してください"}`);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [autoMonth, session?.user.id, publicationRefresh, validPublicationMonth]);
+
   const [searchMonth, setSearchMonth] = useState(autoMonth);
   const [monthSearchMessage, setMonthSearchMessage] = useState("");
   useEffect(() => { setSearchMonth(autoMonth); setSelectedWeek(0); }, [autoMonth]);
@@ -1196,6 +1239,16 @@ const orderedNames = Array.from(
         const name = String(row.driver_name ?? "");
         if (worked[date] && name) worked[date].push(normalizeDriverName(name));
       });
+    }
+    const { data: previousPublicDays, error: previousPublicError } = await supabase
+      .from("shift_public_days").select("work_date,assignments")
+      .eq("month_key", previousMonth).gte("work_date", sixDates[0]).lte("work_date", sixDates[5]);
+    if (previousPublicError) throw new Error(`前月公開配置読込エラー：${previousPublicError.message}`);
+    for (const day of previousPublicDays ?? []) {
+      const date = String(day.work_date).slice(0, 10);
+      const rows = Array.isArray(day.assignments) ? day.assignments : [];
+      if (worked[date]) worked[date] = rows.filter((row: { driver_name?: string }) => Boolean(row.driver_name))
+        .map((row: { driver_name: string }) => normalizeDriverName(row.driver_name));
     }
     const result = { month: monthKey, worked };
     setPreviousMonthSafety(result);
@@ -4605,6 +4658,7 @@ const monthlyCourseNames = uniqueCourseNames([
     if (!session) return setCloudMessage("先に管理者ログインしてください。");
     setCloudBusy(true);
     setCloudMessage("");
+    setPublicationRefresh((value) => value + 1);
     const cloudMonthKey = canonicalMonthKey(targetMonth);
 
     // 共有画面と同じ公開済み月を最優先で読む
@@ -4646,7 +4700,7 @@ const monthlyCourseNames = uniqueCourseNames([
       setSelectedDate(`${cloudMonthKey}-01`);
       setSelectedWeek(0);
       setCloudBusy(false);
-      setMonthStatus("draft");
+
       setCloudMessage(`${cloudMonthKey}のクラウドデータはまだありません。`);
       return;
     }
@@ -4681,7 +4735,7 @@ const monthlyCourseNames = uniqueCourseNames([
       setAutoMonth(cloudMonthKey);
       setSelectedDate(`${cloudMonthKey}-01`);
       setSelectedWeek(0);
-      setMonthStatus(monthRow.status as "draft" | "published");
+
       setCloudMessage(
         `${cloudMonthKey}のクラウド月は見つかりましたが、配置データが0件です。現在の画面は保持しました。`,
       );
@@ -4750,7 +4804,7 @@ const monthlyCourseNames = uniqueCourseNames([
     setAutoMonth(cloudMonthKey);
     setSelectedWeek(0);
     setRequestedDaysOff((previous) => ({ ...previous, ...loadedConditions }));
-    setMonthStatus(monthRow.status as "draft" | "published");
+
     setSelectedDate(`${cloudMonthKey}-01`);
     setCloudBusy(false);
     setCloudMessage(
@@ -4769,7 +4823,7 @@ const monthlyCourseNames = uniqueCourseNames([
       setAutoMonth(searchMonth);
       setSelectedDate(`${searchMonth}-01`);
       setSelectedWeek(0);
-      setMonthStatus("draft");
+
       setMonthSearchMessage(`${searchMonth}の端末保存シフトを表示しています。公開状態はクラウド読込で確認できます。`);
       return;
     }
@@ -4888,7 +4942,7 @@ const monthlyCourseNames = uniqueCourseNames([
       );
       [...previousSix, ...monthDates].forEach((date) => {
         streak = dates.has(date) ? streak + 1 : 0;
-        if (streak === 7) {
+        if (streak >= 7) {
           const displayName =
             getUniqueDrivers().find(
               (driver) => normalizeDriverName(driver.name) === driverKey,
@@ -4908,148 +4962,98 @@ const monthlyCourseNames = uniqueCourseNames([
     previousMonthSafety,
   ]);
 
+  // 選択期間外の未配置で1週間分の公開が止まらないようにする。
+  const rangeChecks = finalChecks.filter((issue) => {
+    const date = issue.match(/^\d{4}-\d{2}-\d{2}/)?.[0];
+    return !date || (date >= publishStart && date <= publishEnd);
+  });
+  // 選択期間外で既に公開された配置は、下書きではなく公開時点の配置を使って7連勤も確認。
+  if (validPublicationRange && publicationReady && previousMonthSafety?.month === autoMonth) {
+    const combined = new Map<string, Set<string>>();
+    const addWorked = (date: string, names: string[]) => names.forEach((name) => {
+      if (!name) return;
+      const key = normalizeDriverName(name);
+      const dates = combined.get(key) ?? new Set<string>();
+      dates.add(date);
+      combined.set(key, dates);
+    });
+    Object.entries(previousMonthSafety.worked).forEach(([date, names]) => addWorked(date, names));
+    publicationDates.forEach((date) => {
+      if (date >= publishStart && date <= publishEnd) {
+        addWorked(date, Object.values(shiftsByDate[date] ?? {}).flat().filter((course) => Boolean(course.driver)).map((course) => course.driver));
+      } else {
+        const day = publicDays.find((item) => item.work_date === date);
+        if (day) addWorked(date, day.assignments.map((row) => row.driver_name ?? ""));
+      }
+    });
+    const dates = [...Object.keys(previousMonthSafety.worked).sort(), ...publicationDates];
+    combined.forEach((worked, name) => {
+      let streak = 0;
+      dates.forEach((date, index) => {
+        streak = worked.has(date) ? streak + 1 : 0;
+        if (streak >= 7 && dates.slice(index - 6, index + 1).some((d) => d >= publishStart && d <= publishEnd)) {
+          const issue = `${date} ${name}：公開済み配置と合わせて7連勤以上`;
+          if (!rangeChecks.some((existing) => existing.startsWith(date) && normalizeDriverName(existing).includes(name) && existing.includes("7連勤"))) rangeChecks.push(issue);
+        }
+      });
+    });
+  }
+
   const saveCloudMonth = async (publish: boolean) => {
     if (!session) return setCloudMessage("先に管理者ログインしてください。");
-    if (publish && finalChecks.length > 0) {
-      setCloudMessage(
-        `公開できません。公開前チェックの${finalChecks.length}件を直してください。`,
-      );
-      return;
+    if (!validPublicationMonth || !publicationReady) return setCloudMessage("対象月と公開状況を確認してください。");
+    if (publish && (!validPublicationRange || rangeChecks.length > 0)) {
+      return setCloudMessage("公開期間と公開前チェックを確認してください。");
     }
-    setCloudBusy(true);
-    setCloudMessage("");
+    if (publish && !window.confirm(`${publishStart} ～ ${publishEnd} のシフトを公開しますか？\n指定期間以外の公開済みシフトはそのまま残ります。`)) return;
     const cloudMonthKey = canonicalMonthKey(autoMonth);
-    const nextStatus = publish ? "published" : "draft";
     const rows = Object.keys(shiftsByDate)
       .filter((date) => date.startsWith(`${cloudMonthKey}-`))
-      .flatMap((date) =>
-        (Object.keys(shiftsByDate[date]) as Region[]).flatMap((region) =>
-          shiftsByDate[date][region].map((course) => ({
-            work_date: date,
-            area: region,
-            course: course.course,
-            driver_name: course.driver,
-            status: course.status,
-            memo: course.memo,
-            is_locked: course.isLocked,
-          })),
-        ),
-      );
-    if (rows.length === 0) {
-      setCloudBusy(false);
-      setCloudMessage("保存対象のシフトがありません。画面の対象月を確認してください。");
-      return;
-    }
-    const { data: monthRow, error: monthError } = await supabase
-      .from("shift_months")
-      .upsert(
-        {
-          month_key: cloudMonthKey,
-          created_by: session.user.id,
-        },
-        { onConflict: "month_key" },
-      )
-      .select("id")
-      .single();
-    if (monthError || !monthRow) {
-      setCloudBusy(false);
-      setCloudMessage(
-        `保存エラー：${monthError?.message ?? "月データを作成できません"}`,
-      );
-      return;
-    }
-    // 入替中の配置をスマホへ公開しない。照合完了後にだけ再公開する。
-    const { error: stagingError } = await supabase
-      .from("shift_months")
-      .update({ status: "draft", published_at: null })
-      .eq("id", monthRow.id);
-    if (stagingError) {
-      setCloudBusy(false);
-      setCloudMessage(`保存準備エラー：${stagingError.message}`);
-      return;
-    }
-    const assignmentRows = rows.map((row) => ({
-      ...row,
-      shift_month_id: monthRow.id,
-    }));
-    const conditionRows = Object.entries(requestedDaysOff)
-      .filter(([, text]) => text.trim())
-      .map(([driverName, text]) => ({
-        shift_month_id: monthRow.id,
-        driver_name: driverName,
-        condition_text: text,
-      }));
-    const { error: deleteAssignmentError } = await supabase
-      .from("shift_assignments")
-      .delete()
-      .eq("shift_month_id", monthRow.id);
-    const { error: deleteConditionError } = await supabase
-      .from("shift_conditions")
-      .delete()
-      .eq("shift_month_id", monthRow.id);
-    const { error: assignmentError } = assignmentRows.length
-      ? await supabase.from("shift_assignments").insert(assignmentRows)
-      : { error: null };
-    const { error: conditionError } = conditionRows.length
-      ? await supabase.from("shift_conditions").insert(conditionRows)
-      : { error: null };
-    const error =
-      deleteAssignmentError ||
-      deleteConditionError ||
-      assignmentError ||
-      conditionError;
-    if (error) {
-      setCloudBusy(false);
-      return setCloudMessage(`保存エラー：${error.message}。公開状態は更新していません。`);
-    }
+      .flatMap((date) => Object.entries(shiftsByDate[date]).flatMap(([region, courses]) =>
+        courses.map((course) => ({
+          work_date: date, area: region, course: course.course, driver_name: course.driver,
+          status: course.status, memo: course.memo, is_locked: course.isLocked,
+        })),
+      ));
+    if (rows.length === 0) return setCloudMessage("保存対象のシフトがありません。対象月を確認してください。");
+    const conditionRows = Object.entries(requestedDaysOff).filter(([, value]) => value.trim())
+      .map(([driverName, value]) => ({ driver_name: driverName, condition_text: value }));
+    setCloudBusy(true);
+    setCloudMessage("");
+    try {
+      const { data: monthId, error } = await supabase.rpc("fleet_save_shift_period", {
+        p_month: cloudMonthKey, p_assignments: rows, p_conditions: conditionRows,
+        p_start: publish ? publishStart : null, p_end: publish ? publishEnd : null,
+      });
+      if (error || !monthId) throw new Error(error?.message ?? "月データを保存できませんでした。");
+      await supabase.from("shift_history").insert({ shift_month_id: monthId,
+        action: publish ? "published" : "saved_draft", changed_by: session.user.id });
+      setPublication(null);
+      setPublicationRefresh((value) => value + 1);
+      setCloudMessage(publish
+        ? `${publishStart} ～ ${publishEnd} を公開しました。以前の公開分はそのまま残ります。`
+        : `${cloudMonthKey}を下書き保存しました。公開済みシフトは変更していません。`);
+    } catch (error) {
+      setCloudMessage(`保存エラー：${error instanceof Error ? error.message : "保存できませんでした"}`);
+    } finally { setCloudBusy(false); }
+  };
 
-    // 保存した全行を読み直し、管理画面と完全一致した時だけ公開する。
-    const { data: savedRows, error: verifyError } = await supabase
-      .from("shift_assignments")
-      .select("work_date,area,course,driver_name,status,memo,is_locked")
-      .eq("shift_month_id", monthRow.id)
-      .range(0, Math.max(rows.length, 1000));
-    const rowKey = (row: (typeof rows)[number]) =>
-      [row.work_date, row.area, row.course, row.driver_name ?? "", row.status,
-        row.memo ?? "", String(Boolean(row.is_locked))].join("|");
-    const expected = rows.map(rowKey).sort();
-    const actual = (savedRows ?? []).map((row) =>
-      rowKey({
-        work_date: String(row.work_date).slice(0, 10),
-        area: row.area,
-        course: row.course,
-        driver_name: row.driver_name,
-        status: row.status,
-        memo: row.memo,
-        is_locked: row.is_locked,
-      }),
-    ).sort();
-    if (verifyError || expected.length !== actual.length ||
-        expected.some((value, index) => value !== actual[index])) {
-      setCloudBusy(false);
-      setCloudMessage("公開を中止しました。クラウドの配置と管理画面が一致しません。再度保存してください。");
-      return;
-    }
-    const { error: statusError } = await supabase
-      .from("shift_months")
-      .update({
-        status: nextStatus,
-        published_at: publish ? new Date().toISOString() : null,
-      })
-      .eq("id", monthRow.id);
-    setCloudBusy(false);
-    if (statusError) return setCloudMessage(`公開状態の更新エラー：${statusError.message}`);
-    await supabase.from("shift_history").insert({
-      shift_month_id: monthRow.id,
-      action: publish ? "published" : "saved_draft",
-      changed_by: session.user.id,
-    });
-    setMonthStatus(nextStatus);
-    setCloudMessage(
-      publish
-        ? `${autoMonth}を公開しました。スマホ共有画面へ反映されます。`
-        : `${autoMonth}を下書き保存しました。`,
-    );
+  const withdrawPublication = async () => {
+    if (!session || !publicationReady || !validPublicationRange) return;
+    if (!window.confirm(`${publishStart} ～ ${publishEnd} の公開を停止しますか？\n管理画面のシフトは削除されません。`)) return;
+    setCloudBusy(true);
+    setCloudMessage("");
+    try {
+      const { error } = await supabase.rpc("fleet_withdraw_shift_period", {
+        p_month: autoMonth, p_start: publishStart, p_end: publishEnd,
+      });
+      if (error) throw new Error(error.message);
+      setPublication(null);
+      setPublicationRefresh((value) => value + 1);
+      setCloudMessage(`${publishStart} ～ ${publishEnd} の公開を停止しました。`);
+    } catch (error) {
+      setCloudMessage(`公開停止エラー：${error instanceof Error ? error.message : "更新できませんでした"}`);
+    } finally { setCloudBusy(false); }
   };
 
   const toggleCourseLock = (courseId: number) => {
@@ -5446,9 +5450,9 @@ const monthlyCourseNames = uniqueCourseNames([
                     管理者ログイン中
                   </span>
                   <span
-                    className={`rounded-full px-3 py-2 text-sm font-semibold ${monthStatus === "published" ? "bg-emerald-500/15 text-emerald-300" : "bg-amber-500/15 text-amber-200"}`}
+                    className={`rounded-full px-3 py-2 text-sm font-semibold ${publicationReady && publicDays.length ? "bg-emerald-500/15 text-emerald-300" : "bg-amber-500/15 text-amber-200"}`}
                   >
-                    {monthStatus === "published" ? "公開済み" : "下書き"}
+                    {!publicationReady ? "公開状況確認中" : publicDays.length === publicationMonthDays ? "全日公開済み" : publicDays.length ? `${publicDays.length}/${publicationMonthDays}日 公開済み` : "未公開"}
                   </span>
                   <button
                     type="button"
@@ -5460,19 +5464,11 @@ const monthlyCourseNames = uniqueCourseNames([
                   </button>
                   <button
                     type="button"
-                    disabled={cloudBusy}
+                    disabled={cloudBusy || !publicationReady}
                     onClick={() => saveCloudMonth(false)}
                     className="rounded-xl bg-slate-600 px-3.5 py-2 text-sm font-semibold hover:bg-slate-500 disabled:opacity-50"
                   >
                     下書き保存
-                  </button>
-                  <button
-                    type="button"
-                    disabled={cloudBusy || finalChecks.length > 0}
-                    onClick={() => saveCloudMonth(true)}
-                    className="rounded-xl bg-emerald-500 px-3.5 py-2 text-sm font-semibold hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-40"
-                  >
-                    確定・公開
                   </button>
                   <button
                     type="button"
@@ -5512,6 +5508,31 @@ const monthlyCourseNames = uniqueCourseNames([
                   </button>
                 </div>
               )}
+              {session && (
+                <div className="mt-4 rounded-xl border border-white/15 bg-slate-900/60 p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="font-bold text-white">📅 シフト公開期間（{autoMonth}）</h3>
+                    <button type="button" disabled={cloudBusy} onClick={() => setPublicationRefresh((value) => value + 1)} className="rounded-lg border border-white/20 px-3 py-2 text-xs text-slate-200">公開状況を再読込</button>
+                  </div>
+                  {publicationError && <p className="mt-2 text-sm text-rose-200">{publicationError}</p>}
+                  <div className="mt-3 flex flex-wrap items-end gap-3">
+                    <label className="text-sm text-slate-300">開始日<input type="date" disabled={cloudBusy} min={publicationDates[0]} max={publicationDates[publicationDates.length - 1]} value={publishStart} onChange={(event) => choosePublicationRange(event.target.value, publishEnd)} className="mt-1 block rounded-lg border border-white/20 bg-slate-800 px-3 py-2 text-white" /></label>
+                    <label className="text-sm text-slate-300">終了日<input type="date" disabled={cloudBusy} min={publicationDates[0]} max={publicationDates[publicationDates.length - 1]} value={publishEnd} onChange={(event) => choosePublicationRange(publishStart, event.target.value)} className="mt-1 block rounded-lg border border-white/20 bg-slate-800 px-3 py-2 text-white" /></label>
+                    <button type="button" disabled={cloudBusy || !publicationReady || publicDays.length === publicationMonthDays} onClick={selectNextWeek} className="rounded-lg border border-sky-400/40 px-3 py-2 text-sm font-semibold text-sky-200 disabled:opacity-40">次の7日間</button>
+                    <button type="button" disabled={cloudBusy || !validPublicationMonth} onClick={() => choosePublicationRange(publicationDates[0], publicationDates[publicationDates.length - 1])} className="rounded-lg border border-sky-400/40 px-3 py-2 text-sm font-semibold text-sky-200 disabled:opacity-40">月全体</button>
+                  </div>
+                  <div className="mt-3 flex flex-wrap gap-1.5" aria-label="各日の公開状況">
+                    {publicationDates.map((date) => <span key={date} title={`${date} ${publicationReady ? publicDateSet.has(date) ? "公開済み" : "未公開" : "確認中"}`} className={`rounded-md border px-2 py-1 text-xs font-semibold ${publicationReady && publicDateSet.has(date) ? "border-emerald-400/40 bg-emerald-500/20 text-emerald-200" : "border-white/10 bg-slate-800 text-slate-400"} ${validPublicationRange && date >= publishStart && date <= publishEnd ? "ring-1 ring-sky-400" : ""}`}>{Number(date.slice(-2))}日</span>)}
+                  </div>
+                  <p className="mt-2 text-xs text-slate-300">緑：公開済み　灰色：未公開　青枠：選択期間。下書き保存では公開済みの配置は変わりません。</p>
+                  {!validPublicationRange && <p className="mt-2 text-sm text-rose-200">対象月内で、開始日から終了日までを指定してください。</p>}
+                  {validPublicationRange && rangeChecks.length > 0 && <details className="mt-3 text-sm text-rose-200"><summary className="cursor-pointer font-bold">選択期間の公開前チェック：{rangeChecks.length}件</summary><ul className="mt-2 max-h-40 list-disc overflow-y-auto pl-5">{rangeChecks.map((issue, index) => <li key={`${issue}-${index}`}>{issue}</li>)}</ul></details>}
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    <button type="button" disabled={cloudBusy || !publicationReady || !validPublicationRange || rangeChecks.length > 0} onClick={() => void saveCloudMonth(true)} className="rounded-xl bg-emerald-500 px-4 py-2 text-sm font-bold text-slate-950 disabled:opacity-40">選択期間を確定・公開</button>
+                    <button type="button" disabled={cloudBusy || !publicationReady || !validPublicationRange || !publicDays.some((day) => day.work_date >= publishStart && day.work_date <= publishEnd)} onClick={() => void withdrawPublication()} className="rounded-xl border border-rose-400/40 px-4 py-2 text-sm font-bold text-rose-200 disabled:opacity-40">選択期間の公開停止</button>
+                  </div>
+                </div>
+              )}
               {cloudMessage && (
                 <p className="mt-3 text-sm font-semibold text-sky-200">
                   {cloudMessage}
@@ -5524,8 +5545,8 @@ const monthlyCourseNames = uniqueCourseNames([
             >
               <summary className="cursor-pointer font-semibold text-white">
                 {finalChecks.length
-                  ? `⚠️ 公開前チェック：${finalChecks.length}件`
-                  : "✅ 公開前チェック：問題なし"}
+                  ? `⚠️ 月全体チェック：${finalChecks.length}件`
+                  : "✅ 月全体チェック：問題なし"}
               </summary>
               {finalChecks.length > 0 && (
                 <ul className="mt-3 max-h-52 list-disc overflow-y-auto pl-5 text-sm text-rose-100">
