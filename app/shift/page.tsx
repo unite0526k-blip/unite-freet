@@ -526,6 +526,7 @@ export default function ShiftPage() {
   );
   const [fixedDaysOff, setFixedDaysOff] = useState<FixedDaysOff>({});
   const [autoMessage, setAutoMessage] = useState("");
+  const [generationBusy, setGenerationBusy] = useState(false);
   // 「ダーツ301方式」用：月・営業所・ドライバーごとの目標出勤日数
   // Hydration対策：初回レンダーではサーバーとブラウザで同じ値を使う
   const [targetWorkDays, setTargetWorkDays] = useState<
@@ -1267,9 +1268,135 @@ const orderedNames = Array.from(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoMonth, session?.user.id]);
 
-  const generateMonthlyShifts = async () => {
+  // 自動作成と公開は別操作。選択期間を共通化し、公開済みの日は常に保護する。
+  const generateMonthlyShifts = async (rangeOnly: boolean) => {
+    if (generationBusy || cloudBusy) return;
+    if (!session) return setAutoMessage("先に管理者ログインしてください。");
+    if (!validPublicationMonth || (rangeOnly && !validPublicationRange)) {
+      return setAutoMessage("対象月内の開始日・終了日を正しく指定してください。");
+    }
+    const start = rangeOnly ? publishStart : publicationDates[0];
+    const end = rangeOnly ? publishEnd : publicationDates[publicationDates.length - 1];
+    if (!window.confirm(start + " ～ " + end + " の未公開日を自動作成しますか？\n期間外と公開済みの配置は保持します。選択期間内のロックされていない配置は再作成されます。")) return;
+    setGenerationBusy(true);
+    setCloudBusy(true);
+    try {
+      await generateMonthlyShiftsForRange(start, end);
+    } catch (error) {
+      setAutoMessage(`自動作成を中止しました。${error instanceof Error ? error.message : "確認に失敗しました"}。既存の配置は変更していません。`);
+    } finally {
+      setGenerationBusy(false);
+      setCloudBusy(false);
+    }
+  };
+
+  // 管理画面の保存先と同じ月データを照会する。APIの行数制限があっても全件確認。
+  const fetchGenerationMonth = async (monthKey: string) => {
+    const { data: months, error: monthError } = await supabase
+      .from("shift_months").select("id,status").eq("month_key", monthKey)
+      .in("status", ["published", "draft"]);
+    if (monthError) throw new Error("月データの確認エラー：" + monthError.message);
+    const monthRow = months?.find((row) => row.status === "published") ?? months?.find((row) => row.status === "draft");
+    type SavedRow = { work_date: string; area: string; course: string; driver_name: string | null; status: string; memo: string | null; is_locked: boolean | null };
+    const rows: SavedRow[] = [];
+    if (monthRow) {
+      const pageSize = 500;
+      for (let offset = 0; ; offset += pageSize) {
+        const { data, error } = await supabase.from("shift_assignments")
+          .select("work_date,area,course,driver_name,status,memo,is_locked")
+          .eq("shift_month_id", monthRow.id).order("work_date").order("area").order("course")
+          .range(offset, offset + pageSize - 1);
+        if (error) throw new Error("保存済み配置の確認エラー：" + error.message);
+        rows.push(...((data ?? []) as SavedRow[]));
+        if ((data ?? []).length < pageSize) break;
+      }
+    }
+    const { data: days, error: publicError } = await supabase.from("shift_public_days")
+      .select("work_date,assignments").eq("month_key", monthKey);
+    if (publicError) throw new Error("公開済み配置の確認エラー：" + publicError.message);
+    const snapshots = new Map<string, SavedRow[]>();
+    for (const day of days ?? []) {
+      if (!Array.isArray(day.assignments)) throw new Error("公開済み配置の形式を確認してください。");
+      snapshots.set(String(day.work_date).slice(0, 10), day.assignments as SavedRow[]);
+    }
+    return { rows, snapshots };
+  };
+
+  const generateMonthlyShiftsForRange = async (start: string, end: string) => {
     const [year, month] = autoMonth.split("-").map(Number);
     const lastDay = new Date(year, month, 0).getDate();
+    setAutoMessage("公開済み・保存済みシフトを確認中...");
+    const monthDatesForGeneration = Array.from({ length: lastDay }, (_, index) =>
+      `${autoMonth}-${String(index + 1).padStart(2, "0")}`);
+    const nextMonthKey = formatDateKey(new Date(year, month, 1)).slice(0, 7);
+    const nextSixDates = Array.from({ length: 6 }, (_, index) =>
+      formatDateKey(new Date(year, month, index + 1)));
+    const [currentSaved, nextSaved] = await Promise.all([
+      fetchGenerationMonth(autoMonth), fetchGenerationMonth(nextMonthKey),
+    ]);
+    const mutableDates = monthDatesForGeneration.filter((date) =>
+      date >= start && date <= end && !currentSaved.snapshots.has(date));
+    const mutableDateSet = new Set(mutableDates);
+    const skippedPublished = monthDatesForGeneration.filter((date) =>
+      date >= start && date <= end && currentSaved.snapshots.has(date)).length;
+    if (mutableDates.length === 0) {
+      setAutoMessage("指定期間はすべて公開済みです。自動作成では上書きしません。");
+      return;
+    }
+
+    // クラウドへの保存は月単位。未読込の月を作成して保存すると、
+    // 期間外の保存済み配置まで消す恐れがあるので、先に同期を求める。
+    for (const row of currentSaved.rows) {
+      const date = String(row.work_date).slice(0, 10);
+      const region = String(row.area ?? "").replace("営業所", "");
+      const local = shiftsByDate[date]?.[region]?.find((course) => sameCourseName(course.course, row.course));
+      if (!local || ((!mutableDateSet.has(date) || row.is_locked) &&
+        (local.driver !== (row.driver_name ?? "") || local.status !== row.status ||
+         local.memo !== (row.memo ?? "") || local.isLocked !== Boolean(row.is_locked)))) {
+        setAutoMessage(`${date}のクラウド配置と端末の配置が一致しません。既存の編集を確認し、必要なら保存してから「クラウドから読込」を行い、再実行してください。`);
+        return;
+      }
+    }
+
+    // 公開日は公開時の実際の配置を使う。期間外の下書きも保持し、
+    // 最適化内部だけ全枠ロックとして扱う（端末のロック状態は変更しない）。
+    const fixedDays: ShiftsByDate = {};
+    for (const date of monthDatesForGeneration) {
+      if (mutableDateSet.has(date)) continue;
+      const day = emptyOfficeCourses(allRegions);
+      const snapshot = currentSaved.snapshots.get(date);
+      if (snapshot) {
+        snapshot.forEach((row, index) => {
+          const region = String(row.area ?? "").replace("営業所", "");
+          if (!region) return;
+          (day[region] ??= []).push({
+            ...createCourse(index, String(row.course ?? "")),
+            driver: row.driver_name ?? "",
+            status: row.status as CourseStatus,
+            isLocked: true,
+          });
+        });
+      } else {
+        Object.entries(shiftsByDate[date] ?? {}).forEach(([region, courses]) => {
+          day[region] = courses.map((course) => ({ ...course, isLocked: true }));
+        });
+      }
+      fixedDays[date] = day;
+    }
+
+    // 翌月頭6日も確認。公開配置を優先し、未公開なら保存済み・端末の勤務を保守的に照合。
+    const nextWorked = new Map<string, Set<string>>();
+    for (const date of nextSixDates) {
+      const snapshot = nextSaved.snapshots.get(date);
+      const names = snapshot
+        ? snapshot.map((row) => row.driver_name ?? "")
+        : [
+            ...nextSaved.rows.filter((row) => String(row.work_date).slice(0, 10) === date).map((row) => row.driver_name ?? ""),
+            ...Object.values(shiftsByDate[date] ?? {}).flat().map((course) => course.driver),
+          ];
+      nextWorked.set(date, new Set(names.filter(Boolean).map(normalizeDriverName)));
+    }
+
     let previousSafety: Awaited<ReturnType<typeof fetchPreviousMonthSafety>>;
     try {
       previousSafety = await fetchPreviousMonthSafety(autoMonth);
@@ -1653,10 +1780,15 @@ coursePriorityMap.forEach((priorities, normalizedName) => {
     });
     const workedInPreviousMonth = (driverName: string, dateKey: string) =>
       (previousSafety.worked[dateKey] ?? []).includes(normalizeDriverName(driverName));
+    const workedInNextMonth = (driverName: string, dateKey: string) =>
+      nextWorked.get(dateKey)?.has(normalizeDriverName(driverName)) ?? false;
     const previousWorkedDates = (driverName: string) =>
-      previousSixDates.filter((dateKey) => workedInPreviousMonth(driverName, dateKey));
+      [...previousSixDates.filter((dateKey) => workedInPreviousMonth(driverName, dateKey)),
+       ...nextSixDates.filter((dateKey) => workedInNextMonth(driverName, dateKey))];
     const previousAndCurrentDates = (currentDates: string[]) =>
-      [...previousSixDates, ...currentDates];
+      [...previousSixDates, ...currentDates, ...nextSixDates];
+    const sevenWindowTouches = (dates: string[], index: number, target: string) =>
+      dates.slice(Math.max(0, index - 6), index + 1).includes(target);
 
 
     for (let trial = 0; trial < trialCount; trial += 1) {
@@ -1667,6 +1799,39 @@ coursePriorityMap.forEach((priorities, normalizedName) => {
       const streaks = new Map<string, number>();
       const generated: ShiftsByDate = {};
       let unassignedCount = 0;
+      // 先に全固定日の実績を月間上限・301の実績へ反映（選択期間より後も含む）。
+      for (const [date, day] of Object.entries(fixedDays)) {
+        generated[date] = {};
+        const namesToday = new Set<string>();
+        for (const [region, courses] of Object.entries(day)) {
+          generated[date][region] = courses.map((course) => ({ ...course }));
+          const namesInRegion = new Set(courses.filter((course) => course.driver)
+            .map((course) => normalizeDriverName(course.driver)));
+          for (const name of namesInRegion) {
+            const key = regionalCountKey(region, name);
+            regionalWorkCounts.set(key, (regionalWorkCounts.get(key) ?? 0) + 1);
+            namesToday.add(name);
+          }
+        }
+        for (const driver of uniqueDrivers) {
+          if (namesToday.has(normalizeDriverName(driver.name)))
+            workCounts.set(driver.name, (workCounts.get(driver.name) ?? 0) + 1);
+        }
+      }
+      const wouldJoinFixedStreak = (driverName: string, date: string) => {
+        let forward = 0;
+        const dates = [...monthDatesForGeneration, ...nextSixDates];
+        for (let index = dates.indexOf(date) + 1; index < dates.length && forward < 6; index += 1) {
+          const key = dates[index];
+          const worked = nextSixDates.includes(key)
+            ? workedInNextMonth(driverName, key)
+            : Object.values(generated[key] ?? {}).flat().some((course) =>
+                course.driver && normalizeDriverName(course.driver) === normalizeDriverName(driverName));
+          if (!worked) break;
+          forward += 1;
+        }
+        return (streaks.get(driverName) ?? 0) + 1 + forward >= 7;
+      };
 
       // サブ営業所の未配置を防ぐための例外判定。
       // 営業所別301目標に到達していても、全営業所合算の実稼働がまだ目標未満なら
@@ -1839,6 +2004,13 @@ coursePriorityMap.forEach((priorities, normalizedName) => {
     for (let day = 1; day <= lastDay; day += 1) {
       const date = `${autoMonth}-${String(day).padStart(2, "0")}`;
       const weekday = new Date(`${date}T00:00:00`).getDay();
+      if (!mutableDateSet.has(date)) {
+        const fixedNames = new Set(Object.values(generated[date] ?? {}).flat()
+          .filter((course) => course.driver).map((course) => normalizeDriverName(course.driver)));
+        uniqueDrivers.forEach((driver) => streaks.set(driver.name,
+          fixedNames.has(normalizeDriverName(driver.name)) ? (streaks.get(driver.name) ?? 0) + 1 : 0));
+        continue;
+      }
       const courses = { ...emptyOfficeCourses(allRegions), ...createCoursesFromSettings(date, courseSettings) };
 
       (Object.keys(courses) as Region[]).forEach((region, regionIndex) => {
@@ -1867,17 +2039,30 @@ coursePriorityMap.forEach((priorities, normalizedName) => {
       const assignedToday = new Set<string>();
 
       (Object.keys(courses) as Region[]).forEach((region) => {
+        const lockedRegionalNames = new Set<string>();
+        const localLocked = (shiftsByDate[date]?.[region] ?? []).filter((course) => course.isLocked);
+        // コース設定が変わっても、手動ロックされた臨時枠などは残す。
+        localLocked.forEach((locked) => {
+          if (!courses[region].some((course) => sameCourseName(course.course, locked.course)))
+            courses[region].push({ ...locked });
+        });
         courses[region] = courses[region].map((course) => {
-          const locked = shiftsByDate[date]?.[region]?.find(
-            (existing) =>
-              existing.course === course.course && existing.isLocked,
-          );
+          const locked = localLocked.find((existing) => sameCourseName(existing.course, course.course));
           if (locked?.driver) {
-            assignedToday.add(locked.driver);
-            return locked;
+            const name = uniqueDrivers.find((driver) => normalizeDriverName(driver.name) === normalizeDriverName(locked.driver))?.name ?? locked.driver;
+            if (!assignedToday.has(name)) {
+              workCounts.set(name, (workCounts.get(name) ?? 0) + 1);
+            }
+            const regionalKey = regionalCountKey(region, name);
+            if (!lockedRegionalNames.has(name)) {
+              regionalWorkCounts.set(regionalKey, (regionalWorkCounts.get(regionalKey) ?? 0) + 1);
+              lockedRegionalNames.add(name);
+            }
+            assignedToday.add(name);
+            return { ...locked };
           }
-          // 手動設定した非稼働枠は再自動作成しても埋めない。
-          if (locked && isNonOperatingCourse(locked)) return locked;
+          // 手動設定したロック枠（非稼働を含む）を保持。
+          if (locked) return { ...locked };
           return course;
         });
       });
@@ -1953,7 +2138,7 @@ coursePriorityMap.forEach((priorities, normalizedName) => {
               if ((workCounts.get(driver.name) ?? 0) >= maximumWorkDays)
                 return false;
             }
-            if ((streaks.get(driver.name) ?? 0) >= 6) return false;
+            if (wouldJoinFixedStreak(driver.name, date)) return false;
             if (driver.name === "東 真規")
               return (
                 weekday !== 1 &&
@@ -1980,7 +2165,7 @@ coursePriorityMap.forEach((priorities, normalizedName) => {
           })
           .map((course) => {
             // 第1段階で配置済みのコースは第2段階で上書きしない。
-            if (course.driver) return course;
+            if (course.driver || course.isLocked) return course;
             const courseSetting = courseSettings.find(
               (setting) =>
                 setting.region === region && setting.name === course.course,
@@ -2054,7 +2239,7 @@ coursePriorityMap.forEach((priorities, normalizedName) => {
                 if ((workCounts.get(driver.name) ?? 0) >= maximumWorkDays)
                   reasons.push("月間出勤上限");
               }
-              if ((streaks.get(driver.name) ?? 0) >= 6)
+              if (wouldJoinFixedStreak(driver.name, date))
                 reasons.push("7連勤防止");
               if (driver.name === "東 真規" && weekday === 1)
                 reasons.push("月曜固定休");
@@ -2544,7 +2729,7 @@ const coursePriorityPenalty =
               ) {
                 if (occupiedIndex === targetIndex) continue;
                 const occupied = dayCourses[occupiedIndex];
-                if (!occupied.driver) continue;
+                if (!occupied.driver || occupied.isLocked) continue;
 
                 const movedDriver = findDriver(occupied.driver);
                 if (!movedDriver) continue;
@@ -2609,7 +2794,7 @@ const coursePriorityPenalty =
               ) {
                 if (firstIndex === targetIndex) continue;
                 const firstCourse = dayCourses[firstIndex];
-                if (!firstCourse.driver) continue;
+                if (!firstCourse.driver || firstCourse.isLocked) continue;
                 const firstDriver = findDriver(firstCourse.driver);
                 if (!firstDriver) continue;
 
@@ -2638,7 +2823,7 @@ const coursePriorityPenalty =
                   )
                     continue;
                   const secondCourse = dayCourses[secondIndex];
-                  if (!secondCourse.driver) continue;
+                  if (!secondCourse.driver || secondCourse.isLocked) continue;
                   const secondDriver = findDriver(secondCourse.driver);
                   if (!secondDriver) continue;
 
@@ -2747,6 +2932,7 @@ const coursePriorityPenalty =
 
         const works = (key: string) => {
           if (previousSixDates.includes(key)) return workedInPreviousMonth(driverName, key);
+          if (nextSixDates.includes(key)) return workedInNextMonth(driverName, key);
           if (removeDateKey && key === removeDateKey) return false;
           if (key === addDateKey) return true;
           return driverWorksOnGeneratedDate(driverName, key);
@@ -2755,9 +2941,10 @@ const coursePriorityPenalty =
         let streak = 0;
         const monthDates = Array.from({ length: last }, (_, i) =>
           `${autoMonth}-${String(i + 1).padStart(2, "0")}`);
-        for (const dateKey of previousAndCurrentDates(monthDates)) {
-          streak = works(dateKey) ? streak + 1 : 0;
-          if (streak >= 7) return true;
+        const dates = previousAndCurrentDates(monthDates);
+        for (let index = 0; index < dates.length; index += 1) {
+          streak = works(dates[index]) ? streak + 1 : 0;
+          if (streak >= 7 && sevenWindowTouches(dates, index, addDateKey)) return true;
         }
         return false;
       };
@@ -3290,9 +3477,9 @@ const coursePriorityPenalty =
           Array.from({ length: lastDay }, (_, i) =>
             `${autoMonth}-${String(i + 1).padStart(2, "0")}`),
         );
-        for (const key of allDates) {
-          consecutive = dates.has(key) ? consecutive + 1 : 0;
-          if (consecutive >= 7) return true;
+        for (let index = 0; index < allDates.length; index += 1) {
+          consecutive = dates.has(allDates[index]) ? consecutive + 1 : 0;
+          if (consecutive >= 7 && sevenWindowTouches(allDates, index, addDate)) return true;
         }
         return false;
       };
@@ -3406,7 +3593,7 @@ const coursePriorityPenalty =
         (Object.entries(dayShifts) as Array<[Region, Course[]]>).forEach(
           ([region, dayCourses]) => {
           dayCourses.forEach((course) => {
-            if (!course.driver) return;
+            if (!course.driver || course.isLocked) return;
             if (
               (hasAnyExplicitGenerationTarget(course.driver) &&
                 getGenerationTotalTarget(course.driver) === 0) ||
@@ -3794,9 +3981,10 @@ const coursePriorityPenalty =
         if (remove) worked.delete(remove);
         worked.add(add);
         let streak = 0;
-        for (const dateKey of previousAndCurrentDates(monthKeys)) {
-          streak = worked.has(dateKey) ? streak + 1 : 0;
-          if (streak >= 7) return true;
+        const dates = previousAndCurrentDates(monthKeys);
+        for (let index = 0; index < dates.length; index += 1) {
+          streak = worked.has(dates[index]) ? streak + 1 : 0;
+          if (streak >= 7 && sevenWindowTouches(dates, index, add)) return true;
         }
         return false;
       };
@@ -3918,17 +4106,28 @@ const coursePriorityPenalty =
       }
 
       // 修復後の未配置数を採点に使う。
-      unassignedCount = Object.values(generated).reduce(
+      // 保護日を再復元する最終防御。試行中の変更は一切採用しない。
+      for (const [date, day] of Object.entries(fixedDays)) {
+        generated[date] = Object.fromEntries(Object.entries(day)
+          .map(([region, courses]) => [region, courses.map((course) => ({ ...course }))]));
+      }
+      uniqueDrivers.forEach((driver) => {
+        workCounts.set(driver.name, countActualWorkedDates(driver.name).size);
+        allRegions.forEach((region) => regionalWorkCounts.set(regionalCountKey(region, driver.name),
+          monthDatesForGeneration.filter((date) => (generated[date]?.[region] ?? []).some((course) =>
+            course.driver && normalizeDriverName(course.driver) === normalizeDriverName(driver.name))).length));
+      });
+      unassignedCount = mutableDates.map((date) => generated[date] ?? {}).reduce(
         (total, dayShifts) =>
           total +
           Object.values(dayShifts)
             .flat()
-            .filter((course) => !course.driver).length,
+            .filter((course) => !course.driver && !isNonOperatingCourse(course)).length,
         0,
       );
 
       let duplicateCount = 0;
-      Object.values(generated).forEach((dayShifts) => {
+      mutableDates.map((date) => generated[date] ?? {}).forEach((dayShifts) => {
         const assignedNames = new Set<string>();
 
         Object.values(dayShifts)
@@ -3948,10 +4147,11 @@ const coursePriorityPenalty =
       uniqueDrivers.forEach((driver) => {
         let consecutiveDays = 0;
 
-        previousAndCurrentDates(Object.keys(generated).sort())
-          .forEach((dateKey) => {
+        const dates = previousAndCurrentDates(monthDatesForGeneration);
+        dates.forEach((dateKey, index) => {
             const worked = previousSixDates.includes(dateKey)
               ? workedInPreviousMonth(driver.name, dateKey)
+              : nextSixDates.includes(dateKey) ? workedInNextMonth(driver.name, dateKey)
               : Object.values(generated[dateKey] ?? {})
               .flat()
               .some(
@@ -3963,7 +4163,7 @@ const coursePriorityPenalty =
 
             if (worked) {
               consecutiveDays += 1;
-              if (consecutiveDays === 7) sevenDayStreakCount += 1;
+              if (consecutiveDays >= 7 && dates.slice(index - 6, index + 1).some((key) => mutableDateSet.has(key))) sevenDayStreakCount += 1;
             } else {
               consecutiveDays = 0;
             }
@@ -3978,6 +4178,7 @@ const coursePriorityPenalty =
         for (let requiredDay = 1; requiredDay <= lastDay; requiredDay += 1) {
           const dateKey =
             `${autoMonth}-${String(requiredDay).padStart(2, "0")}`;
+          if (!mutableDateSet.has(dateKey)) continue;
           const requiredWeekday =
             new Date(`${dateKey}T00:00:00`).getDay();
 
@@ -4146,10 +4347,9 @@ const coursePriorityPenalty =
     const safetyDates = Array.from({ length: lastDay }, (_, i) =>
       `${autoMonth}-${String(i + 1).padStart(2, "0")}`,
     );
-    const safetyRegions: Region[] = allRegions;
     const slotsForDriverOnDate = (name: string, dateKey: string) =>
-      safetyRegions.flatMap((region) =>
-        (selectedGenerated[dateKey]?.[region] ?? [])
+      Object.entries(selectedGenerated[dateKey] ?? {}).flatMap(([region, courses]) =>
+        courses
           .filter((course) =>
             Boolean(course.driver) &&
             normalizeDriverName(course.driver) === normalizeDriverName(name),
@@ -4159,9 +4359,11 @@ const coursePriorityPenalty =
     let forcedUnassignedForStreak = 0;
     for (const driver of uniqueDrivers) {
       let streakDates: string[] = [];
-      for (const dateKey of previousAndCurrentDates(safetyDates)) {
+      const dates = previousAndCurrentDates(safetyDates);
+      for (const dateKey of dates) {
         const worked = previousSixDates.includes(dateKey)
           ? workedInPreviousMonth(driver.name, dateKey)
+          : nextSixDates.includes(dateKey) ? workedInNextMonth(driver.name, dateKey)
           : slotsForDriverOnDate(driver.name, dateKey).length > 0;
         if (!worked) {
           streakDates = [];
@@ -4169,18 +4371,20 @@ const coursePriorityPenalty =
         }
         streakDates.push(dateKey);
         if (streakDates.length < 7) continue;
+        streakDates = streakDates.slice(-7);
+        if (!streakDates.some((key) => mutableDateSet.has(key))) continue;
 
         // 直近7日のうち、当該ドライバーの全枠が解除可能な日を選ぶ。
         // 同日に複数コースへ入っていても、1日分をまとめて解除する。
         const breakDate = [...streakDates].reverse().find((dayKey) =>
-          dayKey.startsWith(`${autoMonth}-`) &&
+          mutableDateSet.has(dayKey) &&
           slotsForDriverOnDate(driver.name, dayKey).length > 0 &&
           slotsForDriverOnDate(driver.name, dayKey).every(({ course }) => !course.isLocked),
         );
         if (!breakDate) {
           setAutoMessage(
             `自動作成を中止しました。${driver.name}さんの${streakDates[0]}〜${dateKey}に` +
-            `ロック済み配置による7連勤があります。ロックを見直してから再実行してください。` +
+            `変更できない配置（公開済み・期間外・ロック済み）を含む7連勤があります。対象期間と配置を確認してください。` +
             `既存シフトは変更していません。`,
           );
           return;
@@ -4198,25 +4402,31 @@ const coursePriorityPenalty =
     // 最終防御：想定外の連勤が残った場合も適用しない。
     for (const driver of uniqueDrivers) {
       let streak = 0;
-      for (const dateKey of previousAndCurrentDates(safetyDates)) {
+      const dates = previousAndCurrentDates(safetyDates);
+      for (const dateKey of dates) {
         const worked = previousSixDates.includes(dateKey)
           ? workedInPreviousMonth(driver.name, dateKey)
+          : nextSixDates.includes(dateKey) ? workedInNextMonth(driver.name, dateKey)
           : slotsForDriverOnDate(driver.name, dateKey).length > 0;
         streak = worked ? streak + 1 : 0;
-        if (streak >= 7) {
+        if (streak >= 7 && dates.slice(dates.indexOf(dateKey) - 6, dates.indexOf(dateKey) + 1).some((key) => mutableDateSet.has(key))) {
           setAutoMessage(`自動作成を中止しました。${driver.name}さんの7連勤が解消できません。既存シフトは変更していません。`);
           return;
         }
       }
     }
     bestSevenDayStreakCount = 0;
-    bestUnassignedCount = Object.values(selectedGenerated).reduce(
+    bestUnassignedCount = mutableDates.map((date) => selectedGenerated[date] ?? {}).reduce(
       (total, dayShifts) => total + Object.values(dayShifts).flat()
-        .filter((course) => !course.driver).length,
+        .filter((course) => !course.driver && !isNonOperatingCourse(course)).length,
       0,
     );
-    setShiftsByDate((previous) => ({ ...previous, ...selectedGenerated }));
-    setSelectedDate(`${autoMonth}-01`);
+    // 指定された未公開日だけを反映する。期間外の下書き・公開日・他月に触れない。
+    const patch: ShiftsByDate = Object.fromEntries(mutableDates
+      .map((date) => [date, selectedGenerated[date]]));
+    setShiftsByDate((previous) => ({ ...previous, ...patch }));
+    setSelectedDate(mutableDates[0]);
+    setSelectedWeek(Math.floor((Number(mutableDates[0].slice(-2)) - 1) / 7));
 
     const warnings: string[] = [];
     if (bestUnassignedCount > 0)
@@ -4253,7 +4463,9 @@ const coursePriorityPenalty =
         }
       });
     });
-    if (selectedTargetShortages.length > 0) {
+    const allMonthHasShifts = monthDatesForGeneration.every((date) =>
+      mutableDateSet.has(date) || Object.values(fixedDays[date] ?? {}).some((courses) => courses.length > 0));
+    if (selectedTargetShortages.length > 0 && allMonthHasShifts) {
       warnings.push(
         `301未達：${selectedTargetShortages.slice(0, 5).join("、")}${
           selectedTargetShortages.length > 5 ? "ほか" : ""
@@ -4270,11 +4482,13 @@ const coursePriorityPenalty =
           .join("、")}。`
       : "";
 
-    setAutoMessage(
-      warnings.length === 0
-        ? `${trialCount}パターン以内で比較し、エラーのない候補（候補${bestTrial}）を採用しました。${supportSummary}`
-        : `${trialCount}パターンを比較し、最少エラーの候補${bestTrial}を採用しました。${warnings.join("、")}あります。${supportSummary}`,
-    );
+    const summary = `${start}〜${end}：未公開${mutableDates.length}日を自動作成しました。${skippedPublished ? `公開済み${skippedPublished}日は除外しました。` : ""}期間外は変更していません。`;
+    setAutoMessage(summary +
+      (warnings.length === 0
+        ? `候補${bestTrial}を採用。未配置なし。`
+        : `候補${bestTrial}を採用。${warnings.join("、")}があります。`) +
+      (!allMonthHasShifts ? "月間301目標は残りの期間を作成するときにも使用します。" : "") +
+      supportSummary + " 確認後に下書き保存・公開してください。");
   };
   const changeCourseDriver = (courseId: number, driverName: string) => {
     const selectedDriver = standbyDrivers.find(
@@ -5940,7 +6154,7 @@ const monthlyCourseNames = uniqueCourseNames([
 
             <details className="mt-5 rounded-2xl border border-sky-400/20 bg-sky-400/5 p-4">
               <summary className="cursor-pointer text-lg font-semibold text-white">
-                ⚙️ 1か月分のシフトを自動作成
+                ⚙️ シフトを自動作成（月全体・期間指定）
               </summary>
               <div className="mt-4 flex flex-wrap items-end gap-3">
                 <label className="text-sm text-slate-300">
@@ -5948,17 +6162,45 @@ const monthlyCourseNames = uniqueCourseNames([
                   <input
                     type="month"
                     value={autoMonth}
+                    disabled={cloudBusy || generationBusy}
                     onChange={(event) => setAutoMonth(event.target.value)}
                     className="mt-1 block rounded-lg border border-white/10 bg-slate-800 px-3 py-2 text-white"
                   />
                 </label>
                 <button
                   type="button"
-                  onClick={generateMonthlyShifts}
-                  className="rounded-xl bg-emerald-500 px-4 py-2.5 font-semibold text-white hover:bg-emerald-400"
+                  disabled={cloudBusy || generationBusy || !validPublicationMonth}
+                  onClick={() => void generateMonthlyShifts(false)}
+                  className="rounded-xl bg-emerald-500 px-4 py-2.5 font-semibold text-white hover:bg-emerald-400 disabled:opacity-40"
                 >
                   1か月分を自動作成
                 </button>
+              </div>
+              <div className="mt-4 rounded-xl border border-sky-400/20 bg-slate-900/40 p-4">
+                <div className="font-semibold text-sky-200">期間指定で自動作成</div>
+                <div className="mt-3 flex flex-wrap items-end gap-3">
+                  <label className="text-sm text-slate-300">開始日
+                    <input type="date" min={publicationDates[0]} max={publicationDates[publicationDates.length - 1]}
+                      disabled={cloudBusy || generationBusy} value={publishStart}
+                      onChange={(event) => choosePublicationRange(event.target.value, publishEnd)}
+                      className="mt-1 block rounded-lg border border-white/20 bg-slate-800 px-3 py-2 text-white" />
+                  </label>
+                  <label className="text-sm text-slate-300">終了日
+                    <input type="date" min={publicationDates[0]} max={publicationDates[publicationDates.length - 1]}
+                      disabled={cloudBusy || generationBusy} value={publishEnd}
+                      onChange={(event) => choosePublicationRange(publishStart, event.target.value)}
+                      className="mt-1 block rounded-lg border border-white/20 bg-slate-800 px-3 py-2 text-white" />
+                  </label>
+                  <button type="button" disabled={cloudBusy || !publicationReady || publicationDates.every((date) => publicDateSet.has(date))}
+                    onClick={selectNextWeek}
+                    className="rounded-xl border border-sky-400/40 px-3 py-2.5 font-semibold text-sky-200 disabled:opacity-40">次の7日間</button>
+                  <button type="button" disabled={cloudBusy || generationBusy || !validPublicationRange}
+                    onClick={() => void generateMonthlyShifts(true)}
+                    className="rounded-xl bg-sky-600 px-4 py-2.5 font-semibold text-white hover:bg-sky-500 disabled:opacity-40">
+                    {generationBusy ? "作成中…" : "選択期間だけ自動作成"}
+                  </button>
+                </div>
+                <p className="mt-3 text-xs text-slate-400">公開期間と日付選択を共通化しています。期間外・公開済みの日は変更しません。作成した配置は下書きです。</p>
               </div>
 
               <div className="mt-5 rounded-2xl border border-amber-400/30 bg-amber-400/5 p-4">
